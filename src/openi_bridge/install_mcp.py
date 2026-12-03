@@ -36,17 +36,22 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+from collections.abc import Mapping, MutableMapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
+
+import tomlkit
+from tomlkit.exceptions import TOMLKitError
+
+from .client import dump
 
 # 备份文件名用的时区；与 autopoint 一致。
 BEIJING = timezone(timedelta(hours=8))
 
 # 调 claude CLI 的超时。它可能等交互输入，不设上限会把安装卡死。
 CLI_TIMEOUT_SECONDS = 60.0
-
-from .client import dump
 
 SERVER_NAME = "openi-bridge"
 CLAUDE_CONFIG = Path.home() / ".claude.json"
@@ -179,12 +184,8 @@ def console_script() -> List[str]:
 
 
 def codex_block(command: Sequence[str]) -> str:
-    args = ", ".join(json.dumps(part) for part in command[1:])
-    return (
-        f"[mcp_servers.{SERVER_NAME}]\n"
-        f"command = {json.dumps(command[0])}\n"
-        f"args = [{args}]\n"
-    )
+    launch = {"command": command[0], "args": list(command[1:])}
+    return tomlkit.dumps({"mcp_servers": {SERVER_NAME: launch}})
 
 
 def claude_command(command: Sequence[str]) -> List[str]:
@@ -201,23 +202,32 @@ def claude_command(command: Sequence[str]) -> List[str]:
     ]
 
 
-def _upsert_toml_section(text: str, header: str, body: List[str]) -> Tuple[str, str]:
-    """在 config.toml 里加/替换一个 section，其余内容原样保留。"""
-    lines = text.splitlines()
-    start = next((i for i, line in enumerate(lines) if line.strip() == header), None)
-    if start is None:
-        block = [header, *body]
-        if text and not text.endswith("\n"):
-            text += "\n"
-        return text + "\n".join(block) + "\n", "added"
-    end = len(lines)
-    for index in range(start + 1, len(lines)):
-        stripped = lines[index].strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            end = index
-            break
-    merged = lines[:start] + [header, *body] + lines[end:]
-    return "\n".join(merged).rstrip("\n") + "\n", "updated"
+def _update_codex_config(original: bytes, command: Sequence[str]) -> tuple[bytes, str]:
+    """更新启动字段，保留同一配置中的自定义设置与注释。"""
+    config = tomlkit.parse(original.decode("utf-8"))
+    launch = {"command": command[0], "args": list(command[1:])}
+    action = "added"
+    if "mcp_servers" not in config:
+        config["mcp_servers"] = {SERVER_NAME: launch}
+    else:
+        servers = config["mcp_servers"]
+        if not isinstance(servers, MutableMapping):
+            raise ValueError("mcp_servers must be a TOML table")
+        if SERVER_NAME not in servers:
+            servers[SERVER_NAME] = launch
+        else:
+            entry = servers[SERVER_NAME]
+            if not isinstance(entry, MutableMapping):
+                raise ValueError(f"{SERVER_NAME} must be a TOML table")
+            action = "updated"
+            changes = {key: value for key, value in launch.items() if entry.get(key) != value}
+            if not changes:
+                return original, action
+            entry.update(changes)
+
+    updated = config.as_string().encode("utf-8")
+    tomlkit.parse(updated)
+    return updated, action
 
 
 def cursor_payload(command: Sequence[str]) -> str:
@@ -259,24 +269,38 @@ def apply_cursor(command: Sequence[str]) -> Dict[str, Any]:
 
 
 def apply_codex(command: Sequence[str], path: Path) -> Dict[str, Any]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    original = path.read_text() if path.exists() else ""
-    args = ", ".join(json.dumps(part) for part in command[1:])
-    body = [f"command = {json.dumps(command[0])}", f"args = [{args}]"]
-    updated, action = _upsert_toml_section(original, f"[mcp_servers.{SERVER_NAME}]", body)
+    original = path.read_bytes() if path.exists() else b""
+    try:
+        updated, action = _update_codex_config(original, command)
+    except (TOMLKitError, ValueError):
+        return {
+            "path": str(path),
+            "action": "failed",
+            "backup": None,
+            "reason": "无法更新 Codex 配置中的 TOML 启动字段，请检查现有配置。",
+        }
+
     backup = None
     if updated != original:
+        path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            # 备份带时间戳，而不是每次覆盖同一个 .bak：连跑两次写坏了的配置时，
-            # 唯一的 .bak 已经被上一次覆盖，原始内容就找不回来了。
-            stamp = datetime.now(BEIJING).strftime("%Y%m%d%H%M%S")
+            stamp = datetime.now(BEIJING).strftime("%Y%m%d%H%M%S%f")
             backup = path.with_suffix(path.suffix + f".{stamp}.bak")
             shutil.copy2(path, backup)
-        # 先写临时文件再 os.replace：write_text 是就地截断，写到一半失败（磁盘满、
-        # 进程被杀）会留下一个被截断的 config.toml，客户端下次启动就崩。
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(updated)
-        os.replace(tmp, path)
+
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+            ) as handle:
+                tmp = Path(handle.name)
+                handle.write(updated)
+            if backup is not None:
+                shutil.copymode(backup, tmp)
+            os.replace(tmp, path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
     return {"path": str(path), "action": action, "backup": str(backup) if backup else None}
 
 
@@ -326,11 +350,17 @@ def status(command: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         claude_servers = {}
     codex = []
     for path in codex_config_paths():
-        text = path.read_text() if path.exists() else ""
+        try:
+            config = tomlkit.parse(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (TOMLKitError, ValueError):
+            config = {}
+        servers = config.get("mcp_servers")
         codex.append(
             {
                 "path": str(path),
-                "configured": f"[mcp_servers.{SERVER_NAME}]" in text,
+                "configured": (
+                    isinstance(servers, Mapping) and isinstance(servers.get(SERVER_NAME), Mapping)
+                ),
             }
         )
     dsh = []
@@ -394,11 +424,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "dsh": apply_all_dsh(command),
             "cursor": apply_cursor(command),
         }
+        report["ok"] = all(entry["action"] != "failed" for entry in report["applied"]["codex"])
         report["status"] = status(command)
 
     if args.json:
         print(dump(report))
-        return 0
+        return 0 if report["ok"] else 1
 
     state = report["status"]
     print(f"启动命令    {' '.join(command)}")
@@ -419,7 +450,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("dsh         未发现 profile（$DSH_HOME/profiles/*/cordis.patch.yml）")
     if "applied" in report:
         for entry in report["applied"]["codex"]:
-            print(f"写入 Codex  {entry['action']}  {entry['path']}")
+            detail = f"（{entry['reason']}）" if entry.get("reason") else ""
+            print(f"写入 Codex  {entry['action']}  {entry['path']}{detail}")
         claude_result = report["applied"]["claude"]
         detail = f"（{claude_result['stderr']}）" if claude_result.get("stderr") else ""
         print(f"写入 Claude {claude_result.get('action')}{detail}")
@@ -442,7 +474,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"cursor --add-mcp '{cursor_payload(command)}'")
         print()
         print("加 --apply 就直接写进去。")
-    return 0
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":  # pragma: no cover

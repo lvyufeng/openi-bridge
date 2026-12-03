@@ -51,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .client import COMPUTE_SOURCES as ALL_SOURCES
-from .client import DEFAULT_CLUSTER, OpenIClient, dump
+from .client import DEFAULT_CLUSTER, TASK_TERMINAL_STATUSES, OpenIClient, dump
 from .resources import POINT_ACTIONS
 
 BEIJING = timezone(timedelta(hours=8))
@@ -100,14 +100,6 @@ PREFERRED_SPECS: Sequence[tuple[str, int]] = (
 )
 
 RUNNING_STATUSES = {"RUNNING", "RUNNING_OR_STOPPED"}
-ENDED_STATUSES = {
-    "STOPPED",
-    "FINISHED",
-    "SUCCEEDED",
-    "FAILED",
-    "CREATED_FAILED",
-    "CANCELLED",
-}
 
 
 # --------------------------------------------------------------------- helpers
@@ -225,7 +217,7 @@ def _active_tasks(client: OpenIClient) -> List[Dict[str, Any]]:
         task = item.get("task") if isinstance(item, dict) and "task" in item else item
         if not isinstance(task, dict):
             continue
-        if (task.get("status") or "").upper() not in ENDED_STATUSES:
+        if (task.get("status") or "").upper() not in TASK_TERMINAL_STATUSES:
             out.append(task)
     return out
 
@@ -233,76 +225,39 @@ def _active_tasks(client: OpenIClient) -> List[Dict[str, Any]]:
 def _stop_and_delete(
     client: OpenIClient, task_id: Any, timeout: float = 60.0
 ) -> Dict[str, Any]:
-    """停止并删除一个任务，两步都尽力而为地报告结果。
-
-    "尽力而为" 只适用于报告，不适用于等待：任务在 RUNNING 状态下是被计费的，
-    所以这里必须确认它真的停了才收手。早期版本碰到一次 brief 查询异常就 break，
-    然后照样报 deleted=True，结果就是把一个还在跑的任务说成已清理干净。
-
-    因此这里改成：重试用指数退避、以 timeout 为硬期限，并且把"最后观察到什么
-    状态"一起报出来。deleted=None 表示请求发出去了但没能确认任务已经离开。
-    """
-    report: Dict[str, Any] = {"task_id": task_id}
-    try:
-        client.task_action("stop", task_id)
-        report["stopped"] = True
-    except Exception as exc:  # noqa: BLE001
-        report["stopped"] = False
-        report["stop_error"] = str(exc)
-
-    # 等到任务进入终态；单次查询失败只是没读到，不代表任务停了，所以继续退避重试。
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    status = ""
-    delay = 2.0
-    read_errors = 0
-    while True:
+    """停止并删除任务，两步都用同一套状态确认逻辑。"""
+    results = {}
+    for action in ("stop", "del"):
         try:
-            brief = client.task_brief(task_id)
-            status = (brief.get("status") or "").upper() if isinstance(brief, dict) else ""
-        except Exception as exc:  # noqa: BLE001 - 读不到就退避重试，不当成已停
-            read_errors += 1
-            status = ""
-            report["last_read_error"] = str(exc)
-        if status in ENDED_STATUSES:
-            break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        # 退避但不能睡过期限，否则会跳过最后一次查询、把"没确认"当成"没停"。
-        time.sleep(min(delay, remaining))
-        delay = min(delay * 1.5, 10.0)
+            results[action] = client.task_action_verified(action, task_id, wait_seconds=timeout)
+        except Exception as exc:  # noqa: BLE001 - 停止失败也继续尝试删除
+            results[action] = {"ok": False, "error": str(exc)}
 
-    report["status_at_delete"] = status or None
-    report["status_confirmed_stopped"] = status in ENDED_STATUSES
-    if read_errors:
-        report["status_read_errors"] = read_errors
-    if not report["status_confirmed_stopped"] and report.get("stopped"):
-        # 停止请求被受理了，但没等到终态。仍然尝试删除：平台会拒绝删运行中的任务，
-        # 那样 deleted 为 False，调用方由此知道还得再收一次尾。
-        report["warning"] = (
-            f"停止请求已发出，但 {timeout:g}s 内没确认任务进入终态"
-            f"（最后观察到 {status or '未知'}）。若任务仍在 RUNNING 则仍在计费。"
-        )
-
-    report["del_attempted"] = True
-    try:
-        client.task_action("del", task_id)
-        report["deleted"] = True
-    except Exception as exc:  # noqa: BLE001
-        report["deleted"] = False
-        report["delete_error"] = str(exc)
+    stop, delete = results["stop"], results["del"]
+    report: Dict[str, Any] = {
+        "task_id": task_id,
+        "stopped": stop["ok"],
+        "status_at_delete": stop.get("status", stop.get("status_at_timeout")),
+        "status_confirmed_stopped": stop["ok"],
+        "del_attempted": True,
+        "deleted": delete["ok"],
+    }
+    if "status_at_timeout" in stop:
+        report["warning"] = stop["error"]
+    for operation, result in (("stop", stop), ("delete", delete)):
+        if not result["ok"]:
+            report[f"{operation}_error"] = result["error"]
+        if result.get("status_read_errors"):
+            report["status_read_errors"] = (
+                report.get("status_read_errors", 0) + result["status_read_errors"]
+            )
+            report["last_read_error"] = result["last_read_error"]
     return report
 
 
 def _cleanup_ok(report: Mapping[str, Any]) -> bool:
-    """清理是否真的把任务收干净了（供 ok 字段使用）。
-
-    只要任务可能还在运行就不能算成功——这正是这个模块存在的理由。
-    """
-    if report.get("deleted") is not True:
-        return False
-    # 删除成功即任务已不在，状态未确认也不影响结论；只有删除失败才需要状态佐证。
-    return True
+    """返回任务是否已确认删除。"""
+    return report.get("deleted") is True
 
 
 def reap_leftovers(client: OpenIClient) -> List[Dict[str, Any]]:
@@ -318,17 +273,24 @@ def reap_leftovers(client: OpenIClient) -> List[Dict[str, Any]]:
 def _cheapest_spec(
     client: OpenIClient, job_type: str, compute_source: Optional[str] = None
 ) -> Dict[str, Any]:
-    """挑出单价最低的规格；优先用已经实测能拉起来的 1 分/卡时规格。"""
+    """按优先顺序选择已验证的可开规格，兜底按单价选择。"""
     if compute_source:
-        candidates: List[tuple[Optional[str], Optional[int]]] = [(compute_source, None)]
+        candidates: List[tuple[str, Optional[int]]] = [(compute_source, None)]
     else:
-        candidates = [(source, spec_id) for source, spec_id in PREFERRED_SPECS]
-        # 兜底：所有算力类型里逐个问，挑单价最低的那个。
+        candidates = list(PREFERRED_SPECS)
         candidates += [(source, None) for source in ALL_SOURCES]
+    creation_by_source: Dict[str, Optional[Dict[str, Any]]] = {}
+    blocked_info: Optional[Dict[str, Any]] = None
     best_any: Optional[Dict[str, Any]] = None
     for source, spec_id in candidates:
         try:
-            info = client.creation_info(job_type, source)
+            if source not in creation_by_source:
+                # 查询失败也记在本次选型里，兜底时跳过这个算力类型。
+                creation_by_source[source] = None
+                creation_by_source[source] = client.creation_info(job_type, source)
+            info = creation_by_source[source]
+            if info is None:
+                continue
             specs = (info.get("specs") or {}).get("all") or []
             if spec_id is not None:
                 best = next((s for s in specs if int(s.get("id") or 0) == int(spec_id)), None)
@@ -336,6 +298,10 @@ def _cheapest_spec(
                 priced = [s for s in specs if s.get("unit_price") is not None]
                 best = min(priced, key=lambda s: float(s.get("unit_price") or 0)) if priced else None
             if not best:
+                continue
+            if not info.get("can_create_more", True):
+                if blocked_info is None:
+                    blocked_info = info
                 continue
             picked = {
                 "spec_id": best.get("id"),
@@ -345,14 +311,7 @@ def _cheapest_spec(
                 "cluster": DEFAULT_CLUSTER,
                 "job_type": job_type,
             }
-            # 优先规格命中就走这个；否则记下当前最便宜的再去试下一类。
             if spec_id is not None:
-                if not info.get("can_create_more", True):
-                    return {
-                        "blocked": True,
-                        "reason": "平台报告不能再创建任务（同时只能有 1 个）",
-                        "info": info,
-                    }
                 return picked
             if best_any is None or float(picked["price_per_card_hour"] or 0) < float(
                 best_any["price_per_card_hour"] or 0
@@ -362,6 +321,12 @@ def _cheapest_spec(
             continue
     if best_any is not None:
         return best_any
+    if blocked_info is not None:
+        return {
+            "blocked": True,
+            "reason": "平台报告不能再创建任务",
+            "info": blocked_info,
+        }
     return {"blocked": True, "reason": "没有找到可用的规格"}
 
 
@@ -442,7 +407,7 @@ def launch_and_wait(
         if status in RUNNING_STATUSES:
             report["reached_running"] = True
             break
-        if status in ENDED_STATUSES:
+        if status in TASK_TERMINAL_STATUSES:
             break
         time.sleep(3)
     report["seconds"] = round(time.monotonic() - started, 1)
@@ -479,9 +444,10 @@ def claim_daily_points(
         )
         return report
 
-    reaped = reap_leftovers(client)
-    if reaped:
-        report["reaped"] = reaped
+    if not dry_run:
+        reaped = reap_leftovers(client)
+        if reaped:
+            report["reaped"] = reaped
 
     repo = _pick_repo(client, repo)
     if not repo:
@@ -531,7 +497,7 @@ def claim_daily_points(
             if last_status in RUNNING_STATUSES:
                 reached_running = True
                 break
-            if last_status in ENDED_STATUSES:
+            if last_status in TASK_TERMINAL_STATUSES:
                 break
             time.sleep(3)
         report["reached_running"] = reached_running
@@ -574,22 +540,23 @@ def claim_daily_points(
 
     report["status_after"] = daily_status(client)
     report["changed"] = True
-    report["ok"] = _cleanup_ok(outcome)
-    if not report["ok"]:
-        report["action"] = "partial"
-    elif not report.get("reached_running"):
-        report["action"] = "timeout"
-    else:
-        report["action"] = "claimed"
-    if not report["ok"]:
-        report["reason"] = (
-            "任务没能确认清理干净，请检查 report.cleanup"
-            "（deleted=False 说明删除被拒，任务可能还在运行并计费）"
+    report["ok"] = False
+    if not _cleanup_ok(outcome):
+        report.update(
+            action="partial",
+            reason="任务清理尚未确认，请检查 report.cleanup。",
         )
-    elif report["action"] == "timeout":
-        report["reason"] = (
-            f"任务在 {timeout:.0f} 秒内没进入 RUNNING（集群排队），已停止并删除；"
-            "那 10 分可能还没到账，下次运行会自动重试"
+    elif not report.get("reached_running"):
+        report.update(
+            action="timeout",
+            reason=f"任务在 {timeout:.0f} 秒内没进入 RUNNING，已确认清理。",
+        )
+    elif report["status_after"]["compute_reward_claimed"]:
+        report.update(ok=True, action="claimed")
+    else:
+        report.update(
+            action="pending",
+            reason="任务已确认清理，积分流水暂未显示到账。",
         )
     return report
 
@@ -606,7 +573,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--daily", action="store_true", help="只打印今天每个每日积分项还剩多少、用哪个工具做"
     )
-    parser.add_argument("--dry-run", action="store_true", help="只打印计划，不创建任务")
+    task_mode = parser.add_mutually_exclusive_group()
+    task_mode.add_argument("--dry-run", action="store_true", help="只读预览领分计划")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出")
     parser.add_argument("--repo", default=None, help="任务使用的代码仓 owner/name")
     parser.add_argument("--source", default=None, help="指定算力类型，如 GCU/MLU/ILUVATAR-GPGPU")
@@ -617,13 +585,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="即使今天已经拿到那 10 分也照常跑一遍，用来验证链路是否可用",
     )
-    parser.add_argument("--reap", action="store_true", help="只回收遗留的 autopoint-* 任务")
+    task_mode.add_argument("--reap", action="store_true", help="只回收遗留的自动化任务")
     args = parser.parse_args(argv)
 
     with OpenIClient() as client:
         if args.reap:
             reaped = reap_leftovers(client)
-            report = {"ok": True, "action": "reap", "reaped": reaped, "status": daily_status(client)}
+            report = {
+                "ok": all(_cleanup_ok(task) for task in reaped),
+                "action": "reap",
+                "reaped": reaped,
+                "status": daily_status(client),
+            }
         elif args.daily:
             report = {"ok": True, **daily_status(client), "action": "daily_plan"}
         elif args.status:
@@ -649,7 +622,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 def _print_human(report: Dict[str, Any]) -> None:
     if report.get("action") == "reap":
         reaped = report.get("reaped") or []
-        print(f"回收        {len(reaped)} 个遗留任务 {[r.get('task_id') for r in reaped]}")
+        confirmed = sum(_cleanup_ok(task) for task in reaped)
+        print(f"回收        确认删除 {confirmed}/{len(reaped)} 个遗留任务")
+        for task in reaped:
+            if not _cleanup_ok(task):
+                print(f"回收未确认  #{task.get('task_id')} {task.get('delete_error') or ''}")
         status = report.get("status") or {}
     else:
         status = report.get("status_before") or report
@@ -694,6 +671,7 @@ def _print_human(report: Dict[str, Any]) -> None:
         "partial",
         "claimed",
         "timeout",
+        "pending",
     ):
         print(f"结论        {report.get('action')}：{report.get('reason') or '完成'}")
 

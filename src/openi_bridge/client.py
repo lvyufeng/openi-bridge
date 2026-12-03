@@ -102,6 +102,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from typing import Any, Dict, List, Mapping, Optional
 
 import httpx
@@ -166,18 +167,17 @@ WALK_FILE_LIMIT = int(os.getenv("OPENI_WALK_FILE_LIMIT", "20000"))
 # 与 MAX_TREE_PAGES 分开：目录页比整树页小得多，合理上限本来就不同。
 MAX_LIST_PAGES = int(os.getenv("OPENI_MAX_LIST_PAGES", "500"))
 
-# 任务状态的终态与非终态。计费只在任务处于非终态（还在排队/准备/跑）时发生，
-# 所以"任务是否还在烧积分"这个问题永远可以退回这一组取值来回答。
-_TASK_TERMINAL_STATUSES = frozenset(
-    {"STOPPED", "SUCCEEDED", "FAILED", "CREATED_FAILED", "DELETED", "KILLED"}
+# 这些状态表示任务已经结束。停止操作也接受任务在轮询期间自然结束。
+TASK_TERMINAL_STATUSES = frozenset(
+    {
+        "STOPPED", "FINISHED", "SUCCEEDED", "FAILED", "CREATED_FAILED",
+        "CANCELLED", "KILLED", "DELETED",
+    }
 )
-# stop / restart / del 各自"做完了"对应哪些状态。平台会先回一个过渡态
-# （STOPPING / DELETING / QUEUED），只有走到这里列出的状态才算真的生效。
 _TASK_ACTION_EXPECTED = {
-    "stop": frozenset({"STOPPED", "CREATED_FAILED", "FAILED"}),
+    "stop": TASK_TERMINAL_STATUSES,
     "restart": frozenset(
-        {"WAITING", "QUEUED", "PENDING", "PREPARING", "CREATING",
-         "RUNNING", "STARTING", "STOPPED"}
+        {"WAITING", "QUEUED", "PENDING", "PREPARING", "CREATING", "RUNNING", "STARTING"}
     ),
     "del": frozenset({"DELETED"}),
 }
@@ -434,58 +434,57 @@ def _iter_chunks(path: str, chunk_size: int = CHUNK_SIZE, start_from: int = 1):
             number += 1
 
 
+class _DownloadLimitExceeded(OpenIError):
+    """Raised when a download would exceed its byte budget."""
+
+
+class _DownloadBudget:
+    """A byte budget that can be shared across all files in one pull."""
+
+    def __init__(self, max_bytes: int) -> None:
+        if max_bytes < 0:
+            raise OpenIError("max_bytes 必须为非负数。")
+        self.max_bytes = max_bytes
+        self.remaining = max_bytes
+
+    def consume(self, size: int, label: str) -> None:
+        if size > self.remaining:
+            raise _DownloadLimitExceeded(
+                f"{label} 超过 max_bytes={self.max_bytes} 字节的下载上限，已中止。"
+            )
+        self.remaining -= size
+
+
 def _stream_to_file(
     response_chunks: Any,
     dest: str,
     label: str,
-    max_bytes: Optional[int] = None,
+    max_bytes: int | _DownloadBudget | None = None,
 ) -> Dict[str, Any]:
-    """把一串字节块写进 dest，走"临时文件 + 改名"，失败不留半截也不毁旧文件。
+    """下载到独立的临时文件，完整写入后原子替换目标。
 
-    三个下载入口（仓打包、主体单文件、任务的输出/日志）原本各写了一遍这段逻辑，
-    结果只有一处做了覆盖保护：另外两处的 os.replace 会无条件盖掉同名文件，中途
-    失败还会留下一个 .part。这里收成一处，三条路径行为一致。
-
-    覆盖语义是"要么换成新文件，要么保持旧文件不动"：先把已有文件挪到 .prev，
-    新文件就位后再删 .prev；中途任何失败都把 .prev 换回去。刻意不删 ENOSPC 情况下
-    的 .part——那时它是唯一完整的副本。
+    同一目标的并发下载各自写入自己的临时文件。磁盘写满时保留已经写入的数据，
+    其余失败清理本次下载的临时文件。
     """
-    tmp_path = f"{dest}.part"
+    budget = _DownloadBudget(max_bytes) if isinstance(max_bytes, int) else max_bytes
+    tmp_path = os.path.join(os.path.dirname(dest), f".openi-download-{uuid.uuid4().hex}.part")
     digest = hashlib.md5()
     size = 0
+    owns_temp = False
     try:
-        with open(tmp_path, "wb") as handle:
+        with open(tmp_path, "xb") as handle:
+            owns_temp = True
             for chunk in response_chunks:
+                if budget is not None:
+                    budget.consume(len(chunk), label)
                 handle.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)
-                if max_bytes is not None and size > max_bytes:
-                    raise OpenIError(
-                        f"{label} 超过 max_bytes={max_bytes} 字节，已中止下载。"
-                    )
-    except BaseException:
-        # 只有在确实写坏了（或超限）时才删临时文件；errno 28（磁盘满）时它是
-        # 唯一完整的副本，删掉等于把已经下到的内容也扔掉。
-        if os.path.exists(tmp_path) and not _is_out_of_space():
-            os.remove(tmp_path)
-        raise
-
-    previous = None
-    if os.path.exists(dest):
-        previous = f"{dest}.prev"
-        os.replace(dest, previous)
-    try:
         os.replace(tmp_path, dest)
     except BaseException:
-        if previous and os.path.exists(previous):
-            os.replace(previous, dest)  # 回滚，别把老文件也弄丢
-        # 换名失败时 .part 还在：内容完整但位置不对，留着只会让下次下载多一个
-        # 莫名其妙的分片。ENOSPC 除外——那时它是唯一的副本。
-        if os.path.exists(tmp_path) and not _is_out_of_space():
+        if owns_temp and os.path.exists(tmp_path) and not _is_out_of_space():
             os.remove(tmp_path)
         raise
-    if previous and os.path.exists(previous):
-        os.remove(previous)
     return {
         "path": dest,
         "bytes": size,
@@ -1311,7 +1310,7 @@ class OpenIClient:
     ) -> Dict[str, Any]:
         """把整个代码仓打包成 zip 下载到本地（/repos/{o}/{r}/archive/{ref}.zip）。
 
-        整包边走边写盘，先落在 <目标>.part，下完再改名，中途失败不会留下半截 zip。
+        整包边走边写盘，完整下载后原子替换目标。
         max_bytes 是大小上限，超了立刻中止并删掉临时文件。ref 留空用默认分支。
         """
         if not self.creds.has_token:
@@ -1894,6 +1893,8 @@ class OpenIClient:
         file_name: str,
         dest_path: str,
         parent_dir: str = "",
+        *,
+        max_bytes: int | _DownloadBudget | None = None,
     ) -> Dict[str, Any]:
         """下载一个托管文件到本地 dest_path，返回字节数与 md5（下载后校验用）。"""
         url = self.file_download_url(subject_name, subject_type, file_name, parent_dir)
@@ -1910,7 +1911,8 @@ class OpenIClient:
                     status_code=response.status_code,
                 )
             written = _stream_to_file(
-                response.iter_bytes(DOWNLOAD_CHUNK_BYTES), dest_path, file_name
+                response.iter_bytes(DOWNLOAD_CHUNK_BYTES), dest_path, file_name,
+                max_bytes=max_bytes,
             )
         return {
             "file": file_name,
@@ -1995,8 +1997,8 @@ class OpenIClient:
         """把平台托管的文件拉取到本地目录。
 
         file 为空时递归下载整个主体（保留目录结构），否则只下载该文件。
-        dry_run=True 只列大小不下载。max_bytes 是总字节上限，超出直接报错，
-        防止误拉几十 GB 的 ckpt。已存在且大小一致的文件默认跳过，便于续传。
+        dry_run=True 只列大小不下载。max_bytes 是整个拉取的流式写入上限，超限时
+        中止剩余下载，保留已经完整下载的文件。已存在且大小一致的文件默认跳过。
         max_files 覆盖遍历时的文件数上限（默认 WALK_FILE_LIMIT，可用环境变量
         OPENI_WALK_FILE_LIMIT 调），文件特别多的数据集需要它才能列全。
         数据集里自带的 openi_resource.version 默认跳过。
@@ -2004,8 +2006,13 @@ class OpenIClient:
         if subject_type not in SUBJECT_TYPES:
             raise OpenIError(f"subject_type 只能是 dataset 或 model：{subject_type!r}")
         dest_root = os.path.abspath(os.path.expanduser(dest_dir))
-        # 先按主体总大小做一次廉价的上限拦截，避免对超大主体做全量遍历。
-        if max_bytes is not None and not file:
+        budget = _DownloadBudget(max_bytes) if max_bytes is not None else None
+        # 新目录和覆盖下载没有可以跳过的本地文件，整库拉取时可先用声明大小预检。
+        if (
+            max_bytes is not None
+            and not (file or parent_dir)
+            and (overwrite or not os.path.exists(dest_root))
+        ):
             try:
                 info = self.subject_info(subject_name, subject_type) or {}
                 declared = int(info.get("size") or 0)
@@ -2028,15 +2035,6 @@ class OpenIClient:
             if not include_resource_version:
                 targets = [t for t in targets if t["name"] != "openi_resource.version"]
         known_total = sum(t["size"] or 0 for t in targets)
-        if max_bytes is not None and known_total > max_bytes:
-            if file:
-                hint = "调大 max_bytes，或者去掉这个参数"
-            else:
-                hint = "改用 file 指定单个文件，或用 parent_dir 缩小范围，或调大 max_bytes"
-            raise OpenIError(
-                f"待下载 {known_total} 字节，超过 max_bytes={max_bytes}；"
-                f"{hint}。"
-            )
         plan = {
             "subject": subject_name,
             "subject_type": subject_type,
@@ -2045,12 +2043,11 @@ class OpenIClient:
             "total_bytes": known_total,
             "total_gb": _gb(known_total),
         }
-        if dry_run:
-            return {**plan, "dry_run": True, "files": targets}
 
-        downloaded: List[Dict[str, Any]] = []
         skipped: List[Dict[str, Any]] = []
         failed: List[Dict[str, Any]] = []
+        pending: List[tuple[str, str]] = []
+        pending_bytes = 0
         for target in targets:
             rel = target["name"]
             inside = rel[len(base_dir) :].lstrip("/") if base_dir and rel.startswith(base_dir) else rel
@@ -2068,12 +2065,34 @@ class OpenIClient:
                 ):
                     skipped.append({"file": rel, "bytes": target["size"], "reason": "already-present"})
                     continue
+            except OSError as exc:
+                failed.append({"file": rel, "error": str(exc)})
+                continue
+            pending.append((rel, dest_path))
+            pending_bytes += target["size"] or 0
+
+        if max_bytes is not None and pending_bytes > max_bytes:
+            if file:
+                hint = "调大 max_bytes，或者去掉这个参数"
+            else:
+                hint = "改用 file 指定单个文件，或用 parent_dir 缩小范围，或调大 max_bytes"
+            raise OpenIError(f"待下载 {pending_bytes} 字节，超过 max_bytes={max_bytes}。{hint}。")
+        if dry_run:
+            return {**plan, "dry_run": True, "files": targets}
+
+        downloaded: List[Dict[str, Any]] = []
+        for rel, dest_path in pending:
+            try:
                 record = self.download_file(
                     subject_name, subject_type, os.path.basename(rel), dest_path,
                     parent_dir=os.path.dirname(rel),
+                    max_bytes=budget,
                 )
                 record["file"] = rel
                 downloaded.append(record)
+            except _DownloadLimitExceeded as exc:
+                failed.append({"file": rel, "error": str(exc)})
+                break
             except Exception as exc:  # noqa: BLE001 - 逐文件汇报失败
                 failed.append({"file": rel, "error": str(exc)})
         return {
@@ -2503,8 +2522,8 @@ class OpenIClient:
     ) -> Dict[str, Any]:
         """流式下载一个返回原始文件（非 JSON）的接口。
 
-        给 save_to 时边走边写 <目标>.part，下完再改名，中途失败不留半截文件，
-        同时算出 md5；不给 save_to 时把内容读进内存：能按 UTF-8 解码就当文本
+        给 save_to 时流式写临时文件，完整下载后原子替换目标，同时算出 md5。
+        不给 save_to 时把内容读进内存：能按 UTF-8 解码就当文本
         返回，否则给 base64。max_bytes 在落盘时是硬上限（超了立即中止），在内存
         模式里是截断上限（截断时 truncated 为 True）。
         """
@@ -2541,6 +2560,9 @@ class OpenIClient:
             }
         # 内存模式也必须边读边停：任务输出里的 ckpt 能有几十 GB，先 response.content
         # 再截断等于限制还没生效就先把进程撑爆了。所以这里流式读取，够了就断开。
+        budget = max_bytes if max_bytes is not None else IN_MEMORY_DOWNLOAD_MAX_BYTES
+        if budget < 0:
+            raise OpenIError("max_bytes 必须为非负数。")
         chunks: List[bytes] = []
         total = 0
         truncated = False
@@ -2553,8 +2575,6 @@ class OpenIClient:
                     status_code=response.status_code,
                     payload=response.read().decode("utf-8", "replace")[:200],
                 )
-            # 没给 max_bytes 时也要有个上限，避免一次调用把整个大文件读进内存。
-            budget = max_bytes if max_bytes is not None else IN_MEMORY_DOWNLOAD_MAX_BYTES
             for chunk in response.iter_bytes(DOWNLOAD_CHUNK_BYTES):
                 if total + len(chunk) > budget:
                     chunks.append(chunk[: budget - total])
@@ -2672,9 +2692,17 @@ class OpenIClient:
         actually reached the new state — these calls are billed while a task is
         still RUNNING, so a silent no-op here means paying for nothing.
         """
-        if action not in ("stop", "restart", "del"):
+        if action not in _TASK_ACTION_EXPECTED:
             raise ValueError(f"unsupported action: {action}")
-        return self.post_json(f"/ai_task/{action}", params={"id": task_id}, json_body={})
+        payload = self.post_json(f"/ai_task/{action}", params={"id": task_id}, json_body={})
+        # 这些操作也会回 HTTP 200 + {code, msg}（没有 data）。只在任务变更
+        # 入口判断这种业务错误，保留其他接口对同形状响应的各自处理。
+        if isinstance(payload, Mapping):
+            code = payload.get("code", payload.get("Code"))
+            if code not in (0, "0", None):
+                message = payload.get("msg") or payload.get("Msg")
+                raise OpenIError(f"platform error {code}: {message}", payload=payload)
+        return payload
 
     def task_action_verified(
         self,
@@ -2683,80 +2711,129 @@ class OpenIClient:
         wait_seconds: float = 30.0,
         interval: float = 2.0,
     ) -> Dict[str, Any]:
-        """Run stop/restart/del and confirm the task actually changed state.
-
-        The platform's POST returns success as soon as the request is accepted;
-        the task then walks through transitional states (STOPPING, DELETING,
-        QUEUED...). Stamping ``ok: true`` on that response tells the caller
-        nothing about whether the card was actually released.
-
-        So after the mutation this polls ``/ai_task/brief`` until the status
-        reaches a state consistent with the action, and reports what it saw.
-        ``ok`` is true only when the transition was observed before the deadline;
-        on timeout it is false and ``status_at_timeout`` says where the task is,
-        because a task left in RUNNING is still burning points.
-        """
-        if action not in ("stop", "restart", "del"):
+        """Send a task action and confirm its effect with a fresh status read."""
+        if action not in _TASK_ACTION_EXPECTED:
             raise ValueError(f"unsupported action: {action}")
-        before = self._safe_task_status(task_id)
-        payload = self.task_action(action, task_id)
-        expected = _TASK_ACTION_EXPECTED.get(action, set())
 
-        deadline = time.monotonic() + max(0.0, float(wait_seconds))
-        status = before
-        polls = 0
+        budget = max(0.0, float(wait_seconds))
+        report: Dict[str, Any] = {"ok": False, "action": action, "task_id": task_id, "polls": 0}
+
+        def record_read_error(exc: Exception) -> None:
+            report["status_read_errors"] = report.get("status_read_errors", 0) + 1
+            report["last_read_error"] = str(exc)
+
+        status = None
+        try:
+            status = self._task_status(task_id)
+        except (OpenIError, httpx.RequestError) as exc:
+            record_read_error(exc)
+        report["status_before"] = status
+
+        # 启智对已删除的任务也可能返回 403。先确认该任务确实在账号列表中，
+        # 之后才能用它从列表消失区分删除与无权读取。
+        listed_before = False
+        if action == "del":
+            try:
+                listed_before = self._account_has_task(task_id, time.monotonic() + budget)
+            except (OpenIError, httpx.RequestError) as exc:
+                record_read_error(exc)
+
+        report["payload"] = self.task_action(action, task_id)
+        deadline = time.monotonic() + budget
+        delay = max(0.1, float(interval))
+        max_delay = max(delay, 10.0)
+        saw_terminal = status in TASK_TERMINAL_STATUSES and status != "DELETED"
         while True:
-            status = self._safe_task_status(task_id)
-            polls += 1
-            if not status:
-                # del removes the task entirely: "gone" is the success signal.
-                if action == "del":
-                    return {
-                        "ok": True, "action": action, "task_id": task_id,
-                        "status_before": before, "status": None, "polls": polls,
-                        "note": "任务已不存在，删除完成。",
-                    }
-                break
-            if status.upper() in expected:
-                return {
-                    "ok": True, "action": action, "task_id": task_id,
-                    "status_before": before, "status": status, "polls": polls,
-                    "payload": payload,
-                }
-            if action == "del" and status.upper() in _TASK_TERMINAL_STATUSES:
-                # The listing no longer serves the row but it is not an error.
-                return {
-                    "ok": True, "action": action, "task_id": task_id,
-                    "status_before": before, "status": status, "polls": polls,
-                    "note": "任务已离开列表，删除完成。",
-                }
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(max(0.1, float(interval)))
+            report["polls"] += 1
+            try:
+                status = self._task_status(
+                    task_id, verify_disappearance=listed_before, deadline=deadline
+                )
+            except (OpenIError, httpx.RequestError) as exc:
+                record_read_error(exc)
+            else:
+                confirmed = status in _TASK_ACTION_EXPECTED[action]
+                if action == "restart":
+                    confirmed = confirmed and saw_terminal
+                    if status in TASK_TERMINAL_STATUSES and status != "DELETED":
+                        saw_terminal = True
+                elif status is None:
+                    confirmed = True
+                if confirmed:
+                    report.update(ok=True, status=status)
+                    if action == "del" and status is None:
+                        report["note"] = "任务已不存在，删除完成。"
+                    return report
 
-        return {
-            "ok": False, "action": action, "task_id": task_id,
-            "status_before": before, "status_at_timeout": status, "polls": polls,
-            "payload": payload,
-            "error": (
-                f"{wait_seconds:g}s 内任务状态没有变为 {'/'.join(sorted(expected)) or '终态'}"
-                f"（现在仍是 {status!r}）。若为 stop 且状态仍为 RUNNING，任务仍在计费，"
-                f"请稍后再查 openi_get_task。"
-            ),
-        }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 1.5, max_delay)
 
-    def _safe_task_status(self, task_id: Any) -> str:
-        """Read a task's status, tolerating the shapes the brief endpoint uses."""
+        goal = {"stop": "任务已停止", "restart": "任务进入新一轮调度", "del": "任务已删除"}[action]
+        error = f"{budget:g}s 内未确认{goal}（最后观测状态为 {status or '未知'}）。"
+        if action == "stop" and status == "RUNNING":
+            error += "若任务仍在 RUNNING 则仍在计费，请稍后再查 openi_get_task。"
+        report.update(status_at_timeout=status, error=error)
+        return report
+
+    def _task_status(
+        self, task_id: Any, *, verify_disappearance: bool = False, deadline: float = 0.0
+    ) -> Optional[str]:
+        """Read the status, with None reserved for confirmed absence."""
         try:
             brief = self.task_brief(task_id)
-        except Exception:  # noqa: BLE001 - a transient read must not mask the action
-            return ""
+        except OpenIError as exc:
+            if exc.status_code == 404:
+                return None
+            if exc.status_code == 403 and verify_disappearance:
+                if not self._account_has_task(task_id, deadline):
+                    return None
+            raise
         if isinstance(brief, Mapping):
             for key in ("status", "Status", "task_status", "TaskStatus"):
                 value = brief.get(key)
-                if isinstance(value, str) and value:
-                    return value
-        return ""
+                if isinstance(value, str) and value.strip():
+                    return value.strip().upper()
+        raise OpenIError("平台未返回有效的任务状态")
+
+    def _account_has_task(self, task_id: Any, deadline: float) -> bool:
+        """Confirm membership or absence in a complete account task listing."""
+        target = str(task_id)
+        seen: set[str] = set()
+        total = None
+        for page in range(1, MAX_LIST_PAGES + 1):
+            data = self.list_tasks(page=page, page_size=50)
+            if not isinstance(data, Mapping):
+                break
+            page_total = data.get("total")
+            if type(page_total) is not int or page_total < 0:
+                break
+            if data.get("page", page) != page or (total is not None and total != page_total):
+                break
+            total = page_total
+            rows = data.get("tasks")
+            if rows is None and total == 0 and "tasks" in data:
+                rows = []
+            if not isinstance(rows, list):
+                break
+
+            for item in rows:
+                task = item.get("task", item) if isinstance(item, Mapping) else None
+                identity = task.get("id") if isinstance(task, Mapping) else None
+                task_key = str(identity)
+                if identity is None or task_key in seen:
+                    raise OpenIError("任务列表包含缺失或重复的任务 ID")
+                if task_key == target:
+                    return True
+                seen.add(task_key)
+
+            if len(seen) == total:
+                return False
+            if not rows or len(seen) > total or time.monotonic() >= deadline:
+                break
+        raise OpenIError("未能完整核对账号的任务列表")
 
     def batch_delete(self, task_ids: List[Any]) -> Any:
         return self.post_json("/ai_task/batch_del", json_body={"id": list(task_ids)})

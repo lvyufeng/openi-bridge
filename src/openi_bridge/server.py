@@ -1471,7 +1471,7 @@ def openi_pull_dataset(
     parent_dir: file 为空时，只拉这个仓内子目录。
     dry_run: True 时只回显会下载哪些文件、多大，不真正下载——拉大文件前先跑一次。
     overwrite: 默认 False，本地已存在且大小一致的文件会跳过，方便续传。
-    max_bytes: 总字节上限，超过直接报错（防止误拉几十 GB）。
+    max_bytes: 本次拉取的流式写入总上限。超限时中止剩余下载，保留已经完整下载的文件。
     max_files: 遍历文件数上限，默认 20000（可用环境变量 OPENI_WALK_FILE_LIMIT 改）。
       文件更多的大数据集要显式调大才拉得全。
 
@@ -1501,7 +1501,7 @@ def openi_pull_model(
     parent_dir: file 为空时只拉这个子目录。
     dry_run: True 时只回显文件名与大小，先看清体积再决定。
     overwrite: 默认 False，本地已存在且大小一致的文件跳过，便于续传。
-    max_bytes: 总字节上限，超过直接报错。
+    max_bytes: 本次拉取的流式写入总上限。超限时中止剩余下载，保留已经完整下载的文件。
     max_files: 遍历文件数上限，默认 20000，分片特别多的库要调大。
 
     ckpt 往往十几 GB，建议先 dry_run，或者直接用 openi_start_task 把它挂到云脑
@@ -2198,13 +2198,12 @@ def openi_start_task_raw(repo: str, payload_json: str, dry_run: bool = True) -> 
 @mcp.tool()
 @tool
 def openi_stop_task(task_id: str, wait_seconds: float = 30.0) -> str:
-    """停止任务并释放算力（停止后停止计费），并回读确认状态真的变成了已停止。
+    """停止任务并释放算力，回读确认任务已进入终态。
 
     平台的停止接口一受理就返回成功，任务本身还要走一段 STOPPING 才真正停。所以
-    这里会轮询到状态确实变化为止，再把观测到的状态报回来。
-    wait_seconds: 最长等多少秒确认状态（默认 30）。超时不会取消停止操作，只是还没
-    观察到结果，返回里 ok=false 并带上 status_at_timeout——如果那时仍是 RUNNING，
-    任务还在计费，需要过一会儿再用 openi_get_task 确认。
+    这里会轮询并返回最后观测到的状态。wait_seconds 是请求受理后的轮询窗口（默认 30 秒）。
+    超时返回 ok=false 和 status_at_timeout。若任务仍在 RUNNING，可以用 openi_get_task
+    继续确认是否释放了算力。
     """
     with _client() as client:
         return dump(client.task_action_verified("stop", task_id, wait_seconds=wait_seconds))
@@ -2213,9 +2212,8 @@ def openi_stop_task(task_id: str, wait_seconds: float = 30.0) -> str:
 def openi_restart_task(task_id: str, wait_seconds: float = 60.0) -> str:
     """重启一个已停止的任务，并回读确认状态真的变了。
 
-    平台受理重启后任务会经过 QUEUED / PREPARING 再到 RUNNING，所以这里等到任务
-    离开"已停止"就算确认成功（不要求等到 RUNNING，那样排队久了会超时）。
-    wait_seconds: 最长等多少秒确认状态，超时只影响确认，不影响重启本身。
+    从已结束状态进入排队、准备或运行时即可确认重启。wait_seconds 是请求受理后的
+    轮询窗口，超时返回最后观测到的状态。
     """
     with _client() as client:
         return dump(client.task_action_verified("restart", task_id, wait_seconds=wait_seconds))
@@ -2224,8 +2222,8 @@ def openi_restart_task(task_id: str, wait_seconds: float = 60.0) -> str:
 def openi_delete_task(task_id: str, wait_seconds: float = 30.0) -> str:
     """删除任务（不可恢复），并回读确认任务确实消失了。
 
-    任务需先处于已停止状态，否则平台可能拒绝。删除之后查不到任务是正常结果，
-    这时 ok=true。wait_seconds 超时不会取消删除，只是没观察到结果。
+    任务需先处于已停止状态，否则平台可能拒绝。确认任务已删除或明确不存在时返回
+    ok=true。wait_seconds 是请求受理后的轮询窗口，超时返回最后观测到的状态。
     """
     with _client() as client:
         return dump(client.task_action_verified("del", task_id, wait_seconds=wait_seconds))
@@ -2296,7 +2294,7 @@ def openi_claim_daily_points(
     repo: 代码仓 owner/name，留空自动选账号下第一个非空仓库。
     compute_source: 指定算力类型（GCU/MLU/ILUVATAR-GPGPU/BIREN-GPU），留空自动挑最便宜的。
     timeout: 等 RUNNING 的最长秒数，默认 900；排队不计费，可以等久一点。
-    dry_run: 只报告将要创建什么，不真的建任务。
+    dry_run: 只读预览领分计划。
     force: 即使今天已经拿到也照常跑一遍，用来验证链路。
 
     注意：这个调用会阻塞到任务跑完（正常 1-5 分钟，最长 timeout），期间不要重复调用。

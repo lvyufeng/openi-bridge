@@ -8,10 +8,18 @@ a stub client.
 
 from __future__ import annotations
 
+import json
+from collections import deque
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
 import pytest
 
 from openi_bridge import autopoint
-from openi_bridge.client import OpenIError, _uploaded_chunk_numbers
+from openi_bridge.auth import Credentials
+from openi_bridge.client import OpenIClient, OpenIError, _uploaded_chunk_numbers
 
 
 class TestUploadedChunkNumbers:
@@ -62,78 +70,263 @@ class TestUploadedChunkNumbers:
             _uploaded_chunk_numbers({"chunks": ["a", "b"]}, 5, "f.bin")
 
 
-class _StubClient:
-    """Minimal stand-in for OpenIClient in the cleanup paths."""
+@pytest.fixture
+def task_api(monkeypatch):
+    """Exercise the real task client with scripted HTTP responses and a fake clock."""
+    now = 0.0
 
-    def __init__(self, statuses, stop_exc=None, del_exc=None, brief_exc_times=0):
-        self._statuses = list(statuses)
-        self._stop_exc = stop_exc
-        self._del_exc = del_exc
-        self._brief_exc_times = brief_exc_times
-        self.stopped = False
-        self.deleted = False
-        self.brief_calls = 0
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
 
-    def task_action(self, action, task_id, repo=None):
-        if action == "stop":
-            if self._stop_exc:
-                raise self._stop_exc
-            self.stopped = True
-            return {"code": 0}
-        if action == "del":
-            if self._del_exc:
-                raise self._del_exc
-            self.deleted = True
-            return {"code": 0}
-        raise AssertionError(action)
+    monkeypatch.setattr("openi_bridge.client.time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
 
-    def task_brief(self, task_id):
-        self.brief_calls += 1
-        if self.brief_calls <= self._brief_exc_times:
-            raise OpenIError("transient read failure")
-        if self._statuses:
-            return {"status": self._statuses.pop(0)}
-        return {"status": "STOPPED"}
+    with ExitStack() as stack:
+        def make(statuses, *, mutations=None, pages=()):
+            observations = deque(statuses)
+            mutations = mutations or {}
+            pages = iter(pages)
+            requests = []
+
+            def handle(request):
+                path = request.url.path.removeprefix("/api/v1/ai_task/")
+                requests.append((request.method, path))
+                if request.method == "POST" and path in ("stop", "del", "restart"):
+                    return httpx.Response(200, json=mutations.get(path, {"code": 0}))
+                if request.method == "GET" and path == "my_list":
+                    response = next(pages, {"total": 0, "tasks": []})
+                    if "page" in response:
+                        assert request.url.params["page"] == str(response["page"])
+                    return httpx.Response(200, json={"code": 0, "data": response})
+                assert request.method == "GET" and path == "brief"
+                observed = observations[0]
+                if len(observations) > 1:
+                    observations.popleft()
+                if isinstance(observed, int):
+                    return httpx.Response(observed)
+                if isinstance(observed, dict):
+                    return httpx.Response(200, json=observed)
+                return httpx.Response(200, json={"code": 0, "data": {"status": observed}})
+
+            client = OpenIClient.__new__(OpenIClient)
+            client.creds = Credentials("https://openi.test", "fixture-token")
+            client._http = stack.enter_context(httpx.Client(
+                base_url="https://openi.test/api/v1",
+                transport=httpx.MockTransport(handle),
+            ))
+            return client, requests
+
+        yield make
 
 
 class TestStopAndDeleteReportsTruth:
     """Cleanup must not claim success while a billed task may still be running."""
 
-    def test_transient_read_error_does_not_abandon_the_wait(self):
-        """One failed status read used to `break` and then report deleted=True."""
-        client = _StubClient(
-            statuses=["RUNNING", "STOPPED"], brief_exc_times=1
-        )
+    def test_transient_read_error_does_not_abandon_the_wait(self, task_api):
+        client, requests = task_api(["RUNNING", 502, "STOPPED", "STOPPED", 404])
         report = autopoint._stop_and_delete(client, 42, timeout=5)
-        assert report["deleted"] is True
+        assert autopoint._cleanup_ok(report) is True
         assert report["status_confirmed_stopped"] is True
         assert report["status_read_errors"] == 1
+        assert [path for method, path in requests if method == "POST"] == ["stop", "del"]
 
-    def test_status_that_never_ends_is_reported_as_unconfirmed(self):
-        """Timing out must surface the last status, not silently pass."""
-        client = _StubClient(statuses=["RUNNING"] * 50)
+    def test_status_that_never_ends_is_reported_as_unconfirmed(self, task_api):
+        client, _ = task_api(["RUNNING"])
         report = autopoint._stop_and_delete(client, 42, timeout=0.2)
+        assert report["stopped"] is False
+        assert report["deleted"] is False
         assert report["status_confirmed_stopped"] is False
         assert report["status_at_delete"] == "RUNNING"
         assert "warning" in report
 
-    def test_failed_delete_is_not_ok(self):
-        client = _StubClient(statuses=["STOPPED"], del_exc=OpenIError("still running"))
-        report = autopoint._stop_and_delete(client, 42, timeout=5)
+    def test_http_success_with_business_rejection_is_not_ok(self, task_api):
+        client, _ = task_api(
+            ["PREPARING"], mutations={"del": {"code": 99, "msg": "task not stopped"}}
+        )
+        report = autopoint._stop_and_delete(client, 42, timeout=0)
         assert report["deleted"] is False
+        assert "task not stopped" in report["delete_error"]
         assert autopoint._cleanup_ok(report) is False
 
-    def test_successful_delete_is_ok(self):
-        client = _StubClient(statuses=["STOPPED"])
-        report = autopoint._stop_and_delete(client, 42, timeout=5)
-        assert autopoint._cleanup_ok(report) is True
-
-    def test_stop_failure_still_attempts_delete(self):
-        client = _StubClient(statuses=["RUNNING"], stop_exc=OpenIError("nope"))
-        report = autopoint._stop_and_delete(client, 42, timeout=0.2)
+    def test_stop_failure_still_attempts_delete(self, task_api):
+        client, requests = task_api(
+            ["RUNNING", "STOPPED", 404],
+            mutations={"stop": {"code": 99, "msg": "stop rejected"}},
+        )
+        report = autopoint._stop_and_delete(client, 42, timeout=0)
         assert report["stopped"] is False
-        assert report["del_attempted"] is not False  # delete was still tried
-        assert client.deleted is True
+        assert report["del_attempted"] is True
+        assert report["deleted"] is True
+        assert [path for method, path in requests if method == "POST"] == ["stop", "del"]
+
+
+@pytest.fixture
+def daily_points_spec(monkeypatch):
+    spec = {"spec_id": 229, "compute_source": "GCU", "cluster": "C2Net"}
+    monkeypatch.setattr(autopoint, "_cheapest_spec", lambda *args: spec)
+    return spec
+
+
+class TestAutopoint:
+    @pytest.mark.parametrize("entry", ["mcp", "cli"])
+    def test_dry_run_never_writes_with_an_active_leftover(
+        self, task_api, daily_points_spec, monkeypatch, capsys, entry
+    ):
+        leftover = {"id": 42, "display_job_name": "openixec-101500", "status": "RUNNING"}
+        client, requests = task_api(["STOPPED"], pages=[{"total": 1, "tasks": [{"task": leftover}]}])
+        monkeypatch.setattr(autopoint, "daily_status", lambda _: {"compute_reward_claimed": False})
+
+        if entry == "mcp":
+            from openi_bridge import server
+
+            monkeypatch.setattr(server, "_client", lambda: client)
+            report = json.loads(server.openi_claim_daily_points(repo="o/r", dry_run=True))
+        else:
+            monkeypatch.setattr(autopoint, "OpenIClient", lambda: client)
+            assert autopoint.main(["--dry-run", "--repo", "o/r", "--json"]) == 0
+            report = json.loads(capsys.readouterr().out)
+
+        assert report["action"] == "dry_run"
+        assert report["planned"] == {"repo": "o/r", **daily_points_spec}
+        assert report["changed"] is False
+        assert all(method == "GET" for method, _ in requests)
+
+    def test_cli_rejects_reap_with_dry_run(self, monkeypatch):
+        def client():
+            pytest.fail("conflicting flags should exit before opening a client")
+
+        monkeypatch.setattr(autopoint, "OpenIClient", client)
+        with pytest.raises(SystemExit) as exc:
+            autopoint.main(["--dry-run", "--reap"])
+        assert exc.value.code == 2
+
+    def test_cli_reap_reports_unconfirmed_cleanup(self, task_api, monkeypatch, capsys):
+        leftover = {"id": 42, "display_job_name": "autopoint-101500", "status": "WAITING"}
+        client, _ = task_api(
+            ["STOPPED"],
+            pages=[{"total": 1, "tasks": [{"task": leftover}]}],
+            mutations={"del": {"code": 99, "msg": "delete rejected"}},
+        )
+        monkeypatch.setattr(autopoint, "OpenIClient", lambda: client)
+        monkeypatch.setattr(autopoint, "daily_status", lambda _: {})
+
+        assert autopoint.main(["--reap", "--json"]) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["ok"] is False
+        assert report["reaped"][0]["deleted"] is False
+
+    @pytest.mark.parametrize(("credited", "action"), [(False, "pending"), (True, "claimed")])
+    def test_claim_result_uses_points_ledger(
+        self, task_api, daily_points_spec, monkeypatch, credited, action
+    ):
+        client, _ = task_api(["RUNNING", "RUNNING", "STOPPED", "STOPPED", 404])
+        statuses = iter([False, credited])
+        monkeypatch.setattr(autopoint, "daily_status", lambda _: {"compute_reward_claimed": next(statuses)})
+        monkeypatch.setattr(client, "create_task", lambda **kwargs: {"id": 42})
+
+        report = autopoint.claim_daily_points(client, repo="o/r", timeout=1)
+        assert report["cleanup"]["deleted"] is True
+        assert report["action"] == action
+        assert report["ok"] is credited
+
+
+class TestCheapestSpec:
+    def _client(self, responses):
+        queried = []
+
+        def creation_info(job_type, source):
+            assert job_type == "DEBUG"
+            queried.append(source)
+            response = responses[source]
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        return SimpleNamespace(creation_info=creation_info), queried
+
+    def _options(self, spec_id, price, **metadata):
+        return {"specs": {"all": [{"id": spec_id, "unit_price": price}]}, **metadata}
+
+    def test_fallback_reuses_success_and_failure_within_each_selection(self, monkeypatch):
+        monkeypatch.setattr(autopoint, "PREFERRED_SPECS", (("GCU", 229), ("MLU", 184)))
+        monkeypatch.setattr(autopoint, "ALL_SOURCES", ("GPU", "GCU", "MLU"))
+        responses = {
+            "GCU": OpenIError("temporary failure"),
+            "MLU": self._options(185, 2),
+            "GPU": self._options(210, 6),
+        }
+        client, queried = self._client(responses)
+
+        assert autopoint._cheapest_spec(client, "DEBUG")["spec_id"] == 185
+        assert queried == ["GCU", "MLU", "GPU"]
+
+        responses["GCU"] = self._options(229, 1)
+        queried.clear()
+        assert autopoint._cheapest_spec(client, "DEBUG")["spec_id"] == 229
+        assert queried == ["GCU"]
+
+    def test_fallback_chooses_cheapest_available_source(self, monkeypatch):
+        monkeypatch.setattr(autopoint, "PREFERRED_SPECS", (("GCU", 229),))
+        monkeypatch.setattr(autopoint, "ALL_SOURCES", ("GPU", "GCU", "NPU"))
+        client, _ = self._client({
+            "GPU": self._options(210, 6, can_create_more=True),
+            "GCU": self._options(230, 1, can_create_more=False),
+            "NPU": self._options(328, "2"),
+        })
+
+        result = autopoint._cheapest_spec(client, "DEBUG")
+        assert result["spec_id"] == 328
+        assert result["compute_source"] == "NPU"
+
+    def test_later_preferred_spec_is_selected_when_first_source_is_blocked(self, monkeypatch):
+        monkeypatch.setattr(autopoint, "PREFERRED_SPECS", (("GCU", 229), ("MLU", 184)))
+        monkeypatch.setattr(autopoint, "ALL_SOURCES", ("GPU", "GCU", "MLU"))
+        client, queried = self._client({
+            "GCU": self._options(229, 1, can_create_more=False),
+            "MLU": self._options(184, 1, can_create_more=True),
+            "GPU": self._options(210, 0),
+        })
+
+        assert autopoint._cheapest_spec(client, "DEBUG")["spec_id"] == 184
+        assert queried == ["GCU", "MLU"]
+
+    def test_reports_quota_when_all_fallback_specs_are_blocked(self, monkeypatch):
+        monkeypatch.setattr(autopoint, "PREFERRED_SPECS", (("GCU", 229),))
+        monkeypatch.setattr(autopoint, "ALL_SOURCES", ("GCU", "MLU"))
+        blocked = self._options(230, 1, can_create_more=False, limit_count=1)
+        client, queried = self._client({
+            "GCU": blocked,
+            "MLU": self._options(185, 2, can_create_more=False),
+        })
+
+        result = autopoint._cheapest_spec(client, "DEBUG")
+        assert result["blocked"] is True
+        assert result["info"] == blocked
+        assert "不能再创建任务" in result["reason"]
+        assert queried == ["GCU", "MLU"]
+
+    @pytest.mark.parametrize("entry", ["claim_daily_points", "run_on_card"])
+    def test_requested_source_respects_quota_before_launch(self, monkeypatch, entry):
+        from openi_bridge import exec_on_card
+
+        client, queried = self._client({"GCU": self._options(230, 1, can_create_more=False)})
+        client.list_tasks = lambda **kwargs: {"tasks": []}
+
+        def create_task(**kwargs):
+            pytest.fail("quota-blocked source should never reach task creation")
+
+        client.create_task = create_task
+        monkeypatch.setattr(autopoint, "daily_status", lambda _: {"compute_reward_claimed": False})
+
+        if entry == "claim_daily_points":
+            result = autopoint.claim_daily_points(client, repo="o/r", compute_source="GCU", timeout=1)
+            assert result["action"] == "blocked"
+        else:
+            result = exec_on_card.run_on_card(client, "print(1)", repo="o/r", compute_source="GCU")
+            assert result["spec_blocked"]["info"]["can_create_more"] is False
+        assert result["ok"] is False
+        assert result["changed"] is False
+        assert queried == ["GCU"]
 
 
 class TestTokenRedaction:
@@ -284,23 +477,6 @@ class TestKernelReplyStatus:
                           "content": {"text": "partial"}}])
         assert out["ok"] is False
         assert out["error"]
-
-
-class TestDownloadDoesNotClobber:
-    """A failed download must not destroy the previous good file."""
-
-    def test_previous_file_survives_a_failed_replace(self, tmp_path):
-        import os
-
-        dest = tmp_path / "data.bin"
-        dest.write_bytes(b"GOOD-OLD-CONTENT")
-        previous = str(dest) + ".prev"
-        os.replace(dest, previous)
-        try:
-            raise OSError(28, "No space left on device")
-        except BaseException:
-            os.replace(previous, dest)
-        assert dest.read_bytes() == b"GOOD-OLD-CONTENT"
 
 
 class TestPollingSurvivesTransientErrors:
@@ -528,12 +704,7 @@ class TestToolDecoratorInvariant:
 
 
 class TestStreamToFile:
-    """The three download paths share one writer, so its guarantees are load-bearing.
-
-    Before they were unified only one of the three protected the destination:
-    the others called os.replace unconditionally, replacing a previously good
-    file with a partial one and leaving .part files behind.
-    """
+    """All download paths share this writer and its replacement semantics."""
 
     def _run(self, dest, chunks, max_bytes=None, label="thing"):
         from openi_bridge.client import _stream_to_file
@@ -580,13 +751,7 @@ class TestStreamToFile:
         assert sorted(p.name for p in tmp_path.iterdir()) == ["out.bin"]
 
     def test_failure_at_the_replace_step_keeps_old_file_and_no_debris(self, tmp_path):
-        """The failure that actually clobbers is the one AT the finalize.
-
-        A mid-write failure returns before os.replace is ever reached, so the
-        destination was never at risk; a failure during the swap itself is what
-        needs the .prev dance. This is the case the first version of the test
-        missed, because it only exercised the mid-write path.
-        """
+        """A replace error leaves the destination and clears the staging file."""
         import os as _os
         from unittest import mock
 
@@ -608,6 +773,37 @@ class TestStreamToFile:
         assert dest.read_bytes() == b"GOOD-OLD-CONTENT"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["out.bin"]
 
+    def test_disk_full_preserves_old_file_and_bytes_already_written(self, tmp_path):
+        import errno
+
+        dest = tmp_path / "out.bin"
+        dest.write_bytes(b"old")
+
+        def chunks():
+            yield b"some data"
+            raise OSError(errno.ENOSPC, "disk full")
+
+        with pytest.raises(OSError, match="disk full"):
+            self._run(dest, chunks())
+        assert dest.read_bytes() == b"old"
+        part, = tmp_path.glob("*.part")
+        assert part.read_bytes() == b"some data"
+
+    def test_overlapping_downloads_use_independent_staging_files(self, tmp_path):
+        dest = tmp_path / "out.bin"
+        dest.write_bytes(b"old")
+
+        def chunks():
+            yield b"abc"
+            self._run(dest, [b"1234567890"], max_bytes=10)
+            assert dest.read_bytes() == b"1234567890"
+            yield b"de"
+
+        result = self._run(dest, chunks(), max_bytes=5)
+        assert result["bytes"] == 5
+        assert dest.read_bytes() == b"abcde"
+        assert list(tmp_path.iterdir()) == [dest]
+
     def test_max_bytes_stops_early_rather_than_buffering(self, tmp_path):
         """The generator must not be drained once the ceiling is passed."""
         from openi_bridge.client import OpenIError
@@ -623,6 +819,129 @@ class TestStreamToFile:
         with pytest.raises(OpenIError):
             self._run(dest, chunks(), max_bytes=250)
         assert len(consumed) < 10, f"read {len(consumed)} chunks past the limit"
+
+    def test_limit_is_checked_before_writing_the_chunk(self, tmp_path, monkeypatch):
+        from unittest.mock import mock_open
+
+        writer = mock_open()
+        monkeypatch.setattr("openi_bridge.client.open", writer, raising=False)
+        with pytest.raises(OpenIError, match="max_bytes=5"):
+            self._run(tmp_path / "out.bin", [b"1234", b"56"], max_bytes=5)
+        writer().write.assert_called_once_with(b"1234")
+
+
+class TestPullSubjectLimits:
+    def _client(self, monkeypatch, sizes, streams, *, collection_size=None):
+        client = OpenIClient.__new__(OpenIClient)
+        client.subject_info = lambda *args: {"size": collection_size}
+        client._remote_file_size = lambda subject, kind, file: sizes[file]
+        client.walk_subject_files = lambda subject, kind, parent, limit: [
+            {"name": file, "size": size} for file, size in sizes.items()
+        ]
+        client.file_download_url = lambda subject, kind, file, parent: f"https://files.test/{file}"
+        requested = []
+
+        @contextmanager
+        def stream(method, url, **kwargs):
+            file = url.rsplit("/", 1)[-1]
+            requested.append(file)
+
+            def iter_bytes(chunk_size):
+                for chunk in streams[file]:
+                    if isinstance(chunk, Exception):
+                        raise chunk
+                    yield chunk
+
+            yield SimpleNamespace(status_code=200, iter_bytes=iter_bytes)
+
+        monkeypatch.setattr("openi_bridge.client.httpx.stream", stream)
+        return client, requested
+
+    @pytest.mark.parametrize("kind", ["dataset", "model"])
+    def test_unknown_file_size_is_enforced_through_mcp(self, tmp_path, monkeypatch, kind):
+        from openi_bridge import server
+
+        client, requested = self._client(
+            monkeypatch, {"weights.bin": None}, {"weights.bin": [b"1234", b"5678", b"9"]}
+        )
+        dest = tmp_path / "weights.bin"
+        dest.write_bytes(b"old")
+        monkeypatch.setattr(server, "_client", lambda: nullcontext(client))
+        pull = getattr(server, f"openi_pull_{kind}")
+
+        result = json.loads(
+            pull("owner/example", str(tmp_path), file=dest.name, max_bytes=8, overwrite=True)
+        )
+        assert result["ok"] is False
+        assert result["downloaded_bytes"] == 0
+        assert "max_bytes=8" in result["failed"][0]["error"]
+        assert requested == [dest.name]
+        assert dest.read_bytes() == b"old"
+        assert list(tmp_path.iterdir()) == [dest]
+
+    @pytest.mark.parametrize("broken_first", [False, True])
+    def test_files_share_one_budget_even_after_a_partial_failure(
+        self, tmp_path, monkeypatch, broken_first
+    ):
+        first = [b"123456"]
+        if broken_first:
+            first.append(httpx.ReadError("broken response"))
+        client, requested = self._client(
+            monkeypatch,
+            {"a.bin": 1, "b.bin": 1, "c.bin": 1},
+            {"a.bin": first, "b.bin": [b"78901"], "c.bin": [b"x"]},
+        )
+
+        result = client.pull_subject("owner/example", "dataset", str(tmp_path), max_bytes=10)
+
+        assert result["ok"] is False
+        assert result["downloaded_bytes"] == (0 if broken_first else 6)
+        assert result["failed"][-1]["file"] == "b.bin"
+        assert "max_bytes=10" in result["failed"][-1]["error"]
+        assert requested == ["a.bin", "b.bin"]
+        if broken_first:
+            assert list(tmp_path.iterdir()) == []
+        else:
+            assert list(tmp_path.iterdir()) == [tmp_path / "a.bin"]
+            assert (tmp_path / "a.bin").read_bytes() == b"123456"
+
+    def test_exact_budget_for_a_subdirectory_with_an_empty_file(self, tmp_path, monkeypatch):
+        client, _ = self._client(
+            monkeypatch,
+            {"weights/model.bin": None, "weights/empty.bin": 0},
+            {"model.bin": [b"12345"], "empty.bin": []},
+            collection_size=100,
+        )
+        result = client.pull_subject(
+            "owner/example", "model", str(tmp_path), parent_dir="weights", max_bytes=5
+        )
+
+        assert result["ok"] is True
+        assert result["downloaded_count"] == 2
+        assert result["downloaded_bytes"] == 5
+        assert (tmp_path / "model.bin").read_bytes() == b"12345"
+        assert (tmp_path / "empty.bin").read_bytes() == b""
+
+    @pytest.mark.parametrize("single_file", [False, True])
+    def test_existing_files_do_not_count_towards_transfer_budget(
+        self, tmp_path, monkeypatch, single_file
+    ):
+        existing = tmp_path / "existing.bin"
+        existing.write_bytes(b"previous download")
+        size = existing.stat().st_size
+        client, requested = self._client(
+            monkeypatch, {existing.name: size, "next.bin": 4}, {"next.bin": [b"data"]},
+            collection_size=size + 4,
+        )
+        file, budget = (existing.name, 0) if single_file else (None, 4)
+
+        result = client.pull_subject("owner/example", "dataset", str(tmp_path), file=file, max_bytes=budget)
+
+        assert result["ok"] is True
+        assert result["skipped_count"] == 1
+        assert result["downloaded_bytes"] == budget
+        assert requested == ([] if single_file else ["next.bin"])
+        assert existing.read_bytes() == b"previous download"
 
 
 class TestDownloadConstants:
@@ -933,6 +1252,103 @@ class TestInstallMcpTargets:
         assert second.get("backup") is None
         assert f.read_text(encoding="utf-8").count("[mcp_servers.openi-bridge]") == 1
 
+    def test_codex_reregistration_preserves_custom_settings_and_comments(self, tmp_path):
+        import tomlkit
+
+        m = self._mod()
+        f = tmp_path / "config.toml"
+        original = (
+            "# global comment\n"
+            "model = 'example'\n\n"
+            "[mcp_servers.openi-bridge]\n"
+            "command = '/old/bin/openi-bridge' # launch command\n"
+            "args = [\n  '--old-arg',\n]\n"
+            "enabled = false # leave disabled\n"
+            "startup_timeout_sec = 30\n"
+            "tool_timeout_sec = 1800\n"
+            "enabled_tools = ['openi_whoami']\n\n"
+            "[mcp_servers.openi-bridge.env]\n"
+            "OPENI_PROFILE = 'custom'\n\n"
+            "[mcp_servers.other]\n"
+            "command = '/usr/bin/other'\n"
+        ).encode("utf-8")
+        f.write_bytes(original)
+        command = ["/new folder/bin/openi-bridge", "-m", "openi_bridge.server"]
+        expected = tomlkit.parse(original).unwrap()
+        expected["mcp_servers"]["openi-bridge"].update(command=command[0], args=command[1:])
+
+        result = m.apply_codex(command, f)
+        updated = f.read_bytes()
+
+        assert result["action"] == "updated"
+        assert Path(result["backup"]).read_bytes() == original
+        assert tomlkit.parse(updated).unwrap() == expected
+        assert b"# global comment" in updated
+        assert b"# launch command" in updated
+        assert b"# leave disabled" in updated
+        assert m.apply_codex(command, f)["backup"] is None
+        assert f.read_bytes() == updated
+
+    @pytest.mark.parametrize(
+        "original",
+        [
+            "[mcp_servers.'openi-bridge'] # server\nenabled = false\ncommand = 'old'\n",
+            "mcp_servers = { openi-bridge = { command = 'old', enabled = false } }\n",
+            "mcp_servers.openi-bridge.command = 'old'\nmcp_servers.openi-bridge.enabled = false\n",
+        ],
+    )
+    def test_codex_updates_alternate_table_spellings(self, tmp_path, monkeypatch, original):
+        import tomlkit
+
+        m = self._mod()
+        f = tmp_path / "config.toml"
+        f.write_text(original, encoding="utf-8")
+        command = ["/工作区/📁/openi-bridge", "arg with spaces", r'quote" and slash\path']
+        expected = tomlkit.parse(original).unwrap()
+        expected["mcp_servers"]["openi-bridge"].update(command=command[0], args=command[1:])
+        monkeypatch.setattr(m, "codex_config_paths", lambda: [f])
+        monkeypatch.setattr(m, "CLAUDE_CONFIG", tmp_path / "claude.json")
+        monkeypatch.setattr(m, "dsh_patch_paths", lambda: [])
+
+        assert m.apply_codex(command, f)["action"] == "updated"
+        assert tomlkit.parse(f.read_bytes()).unwrap() == expected
+        assert m.status(command)["codex_configured"] is True
+
+    @pytest.mark.parametrize(
+        "original",
+        [
+            b"[broken\n",
+            b"mcp_servers = 'invalid'\n",
+            b"[mcp_servers]\nopeni-bridge = false\n",
+            b'model = "\xff"\n',
+        ],
+    )
+    def test_codex_leaves_invalid_configuration_intact(self, tmp_path, original):
+        m = self._mod()
+        f = tmp_path / "config.toml"
+        f.write_bytes(original)
+
+        result = m.apply_codex(["/venv/bin/openi-bridge"], f)
+
+        assert result["action"] == "failed"
+        assert f.read_bytes() == original
+        assert list(tmp_path.iterdir()) == [f]
+
+    def test_codex_cli_returns_failure_for_invalid_configuration(self, tmp_path, monkeypatch, capsys):
+        m = self._mod()
+        f = tmp_path / "config.toml"
+        f.write_bytes(b"[broken\n")
+        monkeypatch.setattr(m, "codex_config_paths", lambda: [f])
+        monkeypatch.setattr(m, "CLAUDE_CONFIG", tmp_path / "claude.json")
+        monkeypatch.setattr(m, "dsh_patch_paths", lambda: [])
+        monkeypatch.setattr(m, "apply_claude", lambda command: {"action": "skipped"})
+        monkeypatch.setattr(m, "apply_cursor", lambda command: {"action": "skipped"})
+
+        assert m.main(["--apply", "--json"]) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["ok"] is False
+        assert report["applied"]["codex"][0]["action"] == "failed"
+
     def test_dsh_handles_the_empty_array_template(self, tmp_path):
         """dsh's default per-profile template is a bare `[]`.
 
@@ -1016,50 +1432,96 @@ class TestInstallMcpTargets:
 class TestTaskActionVerified:
     """The verified wrapper must distinguish acceptance from effect."""
 
-    def _client(self, statuses):
-        from openi_bridge.client import OpenIClient
-
-        client = OpenIClient.__new__(OpenIClient)
-        state = {"i": 0, "posts": []}
-
-        def task_brief(task_id):
-            i = min(state["i"], len(statuses) - 1)
-            state["i"] += 1
-            return {"status": statuses[i]}
-
-        def post_json(path, params=None, json_body=None, timeout=None):
-            state["posts"].append(path)
-            return {"code": 0, "data": {}}
-
-        client.task_brief = task_brief
-        client.post_json = post_json
-        client._state = state
-        return client
-
-    def test_stop_is_ok_once_terminal(self):
-        client = self._client(["RUNNING", "STOPPING", "STOPPED"])
-        out = client.task_action_verified("stop", 7, wait_seconds=5, interval=0.01)
+    @pytest.mark.parametrize("terminal", ["STOPPED", "SUCCEEDED"])
+    def test_stop_is_ok_once_terminal(self, task_api, terminal):
+        client, _ = task_api(["RUNNING", "STOPPING", terminal])
+        out = client.task_action_verified("stop", 42, wait_seconds=5, interval=0.1)
         assert out["ok"] is True
-        assert out["status"] == "STOPPED"
+        assert out["status"] == terminal
 
-    def test_stop_times_out_when_it_never_stops(self):
-        client = self._client(["RUNNING"])
-        out = client.task_action_verified("stop", 7, wait_seconds=0.05, interval=0.01)
+    def test_stop_times_out_when_it_never_stops(self, task_api):
+        client, _ = task_api(["RUNNING", 502])
+        out = client.task_action_verified("stop", 42, wait_seconds=0.3, interval=0.1)
         assert out["ok"] is False
         assert out["status_at_timeout"] == "RUNNING"
+        assert out["status_read_errors"] > 1
         assert "仍在计费" in out["error"]
 
-    def test_delete_is_ok_when_task_disappears(self):
-        client = self._client(["STOPPED"])
-
-        def brief(task_id):
-            return {}  # gone from the listing
-
-        client.task_brief = brief
-        out = client.task_action_verified("del", 7, wait_seconds=1, interval=0.01)
+    @pytest.mark.parametrize("observed", [404, "DELETED"])
+    def test_delete_waits_for_confirmed_absence(self, task_api, observed):
+        client, _ = task_api(["STOPPED", 502, "STOPPED", observed])
+        out = client.task_action_verified("del", 42, wait_seconds=0.5, interval=0.1)
         assert out["ok"] is True
+        assert out["status"] == (None if observed == 404 else observed)
+        assert out["polls"] == 3
+        assert out["status_read_errors"] == 1
 
-    def test_rejects_unknown_action(self):
-        client = self._client(["RUNNING"])
+    @pytest.mark.parametrize("observed", ["STOPPED", 502, {}, 403])
+    def test_delete_stays_unconfirmed_without_evidence(self, task_api, observed):
+        client, _ = task_api(["STOPPED", observed])
+        out = client.task_action_verified("del", 42, wait_seconds=0.3, interval=0.1)
+        assert out["ok"] is False
+        assert out["status_at_timeout"] == "STOPPED"
+        assert out["polls"] > 1
+
+    def test_delete_verifies_account_listing_after_forbidden(self, task_api):
+        other_task = {"task": {"id": 41}}
+        task = {"task": {"id": 42}}
+        client, _ = task_api(
+            ["STOPPED", 403],
+            pages=[
+                {"page": 1, "total": 2, "tasks": [other_task]},
+                {"page": 2, "total": 2, "tasks": [task]},
+                {"page": 1, "total": 1, "tasks": [other_task]},
+            ],
+        )
+        out = client.task_action_verified("del", "42", wait_seconds=1)
+        assert out["ok"] is True
+        assert out["status"] is None
+
+    def test_delete_needs_complete_listing_after_forbidden(self, task_api):
+        task = {"task": {"id": 42}}
+        other_task = {"task": {"id": 41}}
+        incomplete = [
+            {"page": 1, "total": 2, "tasks": [other_task]},
+            {"page": 2, "total": 2, "tasks": []},
+        ]
+        client, _ = task_api(
+            ["STOPPED", 403],
+            pages=[{"page": 1, "total": 1, "tasks": [task]}, *incomplete, *incomplete],
+        )
+        out = client.task_action_verified("del", 42, wait_seconds=0.5)
+        assert out["ok"] is False
+        assert out["status_at_timeout"] == "STOPPED"
+        assert "未能完整核对" in out["last_read_error"]
+
+    def test_delete_keeps_waiting_if_forbidden_task_is_still_listed(self, task_api):
+        page = {"total": 1, "tasks": [{"task": {"id": 42}}]}
+        client, _ = task_api(
+            ["STOPPED", 403],
+            pages=[page, page, {"total": 0, "tasks": None}],
+        )
+        out = client.task_action_verified("del", 42, wait_seconds=0.5, interval=0.1)
+        assert out["ok"] is True
+        assert out["polls"] == 2
+
+    @pytest.mark.parametrize("status", ["STOPPED", "RUNNING"])
+    def test_restart_rejects_an_unchanged_status(self, task_api, status):
+        client, _ = task_api([status])
+        out = client.task_action_verified("restart", 42, wait_seconds=0.3, interval=0.1)
+        assert out["ok"] is False
+        assert out["status_at_timeout"] == status
+
+    def test_restart_is_confirmed_once_a_new_run_is_queued(self, task_api):
+        client, _ = task_api(["STOPPED", "STOPPED", 502, "QUEUED"])
+        out = client.task_action_verified("restart", 42, wait_seconds=0.5, interval=0.1)
+        assert out["ok"] is True
+        assert out["status_before"] == "STOPPED"
+        assert out["status"] == "QUEUED"
+        assert out["polls"] == 3
+
+    def test_rejects_unknown_action(self, task_api):
+        client, requests = task_api(["RUNNING"])
         with pytest.raises(ValueError):
-            client.task_action_verified("explode", 7)
+            client.task_action_verified("explode", 42)
+        assert requests == []

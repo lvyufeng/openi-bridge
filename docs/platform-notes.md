@@ -107,9 +107,8 @@
   `truncated` 为 true。`openi_list_repo_commits` 走 `/commits`，
   它的 `path` 过滤参数在这套部署上是空操作（实测传任何 path 都返回全量历史），所以工具
   没有暴露这个参数；要看某个文件的内容直接 `openi_read_repo_file`。
-- `openi_download_repo_archive` 走 `/archive/{ref}.zip`，边下边写盘，先落在
-  `<目标>.part` 下完再改名，中途失败或超过 `max_bytes` 都会把临时文件删掉，不会留下
-  半截 zip。
+- `openi_download_repo_archive` 走 `/archive/{ref}.zip`，在目标目录写独立的 `.part`
+  文件，完整下载后原子替换目标。超出 `max_bytes` 会清理临时文件。磁盘写满时保留已写入的分片。
 - 任务输出（`/ai_task/output*`）在平台侧是**异步索引**的：任务刚进 `SUCCEEDED` 时
   `output.status` 是 1、`file_list` 是空的，通常要等一两分钟才变成 `status=0` 并列出
   文件（实测 TASK-14 / TASK-13 都在约两分钟后才刷出来）。所以 `openi_task_output_dir` /
@@ -155,9 +154,9 @@
 - 外链模型（返回里 `external: true`，`external_name` / `external_url` 非空）在平台上
   没有实际文件，`openi_list_subject_files` 会是空、`openi_pull_model` 也拉不到东西；
   真正托管在自己对象存储里的模型 `external` 为 false。
-- 大主体（例如 `Open_Dataset/imagenet`，143GB）会触发全量遍历，因此
-  `openi_pull_dataset` / `openi_pull_model` 在 `max_bytes` 有值且未指定 `file` 时，
-  先读主体的声明体积做一次拦截；真要全量拉请显式调大或省略 `max_bytes`。
+- 整库拉到新目录或启用覆盖时，`openi_pull_dataset` / `openi_pull_model` 会先用主体的
+  声明体积预检 `max_bytes`。续传时已存在且大小一致的文件会跳过，预检和写入限额都按
+  本次待下载的文件计算。
 - `openi_start_task` 的 `dataset_uuid_str` / `pretrain_model_id_str` 支持逗号分隔的
   `owner/name`，工具会先查回 UUID 再创建任务；挂载靠平台把数据迁到集群
   （任务会经过 `dataMigrating`），所以公开 ckpt 可以直接挂、不必先下载。
