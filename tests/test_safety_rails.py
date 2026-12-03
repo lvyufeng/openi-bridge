@@ -9,15 +9,19 @@ a stub client.
 from __future__ import annotations
 
 import json
+import logging
+import subprocess
+import sys
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote_plus
 
 import httpx
 import pytest
 
-from openi_bridge import autopoint
+from openi_bridge import autopoint, task_leases
 from openi_bridge.auth import Credentials
 from openi_bridge.client import OpenIClient, OpenIError, _uploaded_chunk_numbers
 
@@ -71,7 +75,7 @@ class TestUploadedChunkNumbers:
 
 
 @pytest.fixture
-def task_api(monkeypatch):
+def task_api(monkeypatch, isolated_task_leases):
     """Exercise the real task client with scripted HTTP responses and a fake clock."""
     now = 0.0
 
@@ -174,6 +178,8 @@ class TestAutopoint:
     ):
         leftover = {"id": 42, "display_job_name": "openixec-101500", "status": "RUNNING"}
         client, requests = task_api(["STOPPED"], pages=[{"total": 1, "tasks": [{"task": leftover}]}])
+        with task_leases.new_lease(client.creds) as lease:
+            lease.remember(42)
         monkeypatch.setattr(autopoint, "daily_status", lambda _: {"compute_reward_claimed": False})
 
         if entry == "mcp":
@@ -200,20 +206,141 @@ class TestAutopoint:
             autopoint.main(["--dry-run", "--reap"])
         assert exc.value.code == 2
 
-    def test_cli_reap_reports_unconfirmed_cleanup(self, task_api, monkeypatch, capsys):
-        leftover = {"id": 42, "display_job_name": "autopoint-101500", "status": "WAITING"}
-        client, _ = task_api(
-            ["STOPPED"],
-            pages=[{"total": 1, "tasks": [{"task": leftover}]}],
-            mutations={"del": {"code": 99, "msg": "delete rejected"}},
-        )
+    def test_cli_reap_retries_unconfirmed_cleanup(self, task_api, daily_points_spec, monkeypatch, capsys):
+        mutations = {"del": {"code": 99, "msg": "delete rejected"}}
+        claim_client, _ = task_api(["RUNNING", "RUNNING", "STOPPED"], mutations=mutations)
+        monkeypatch.setattr(claim_client, "create_task", lambda **kwargs: {"id": 42})
+        monkeypatch.setattr(autopoint, "daily_status", lambda _: {"compute_reward_claimed": False})
+        claim = autopoint.claim_daily_points(claim_client, repo="o/r", timeout=1)
+        assert claim["action"] == "partial"
+        assert claim["cleanup"]["deleted"] is False
+
+        client, _ = task_api(["STOPPED"], mutations=mutations)
         monkeypatch.setattr(autopoint, "OpenIClient", lambda: client)
-        monkeypatch.setattr(autopoint, "daily_status", lambda _: {})
 
         assert autopoint.main(["--reap", "--json"]) == 1
         report = json.loads(capsys.readouterr().out)
         assert report["ok"] is False
         assert report["reaped"][0]["deleted"] is False
+        assert report["reaped"][0]["changed"] is False
+
+        next_client, _ = task_api(["STOPPED"] * 4 + ["DELETED"])
+        monkeypatch.setattr(autopoint, "OpenIClient", lambda: nullcontext(next_client))
+        assert autopoint.main(["--reap", "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["reaped"][0]["task_id"] == 42
+        assert report["reaped"][0]["deleted"] is True
+        assert autopoint.reap_leftovers(next_client) == []
+
+    def test_claim_reports_cleanup_even_when_spec_is_blocked(self, task_api, monkeypatch):
+        client, _ = task_api(["STOPPED"] * 4 + ["DELETED"])
+        with task_leases.new_lease(client.creds) as lease:
+            lease.remember(42)
+        monkeypatch.setattr(autopoint, "daily_status", lambda _: {"compute_reward_claimed": False})
+        monkeypatch.setattr(autopoint, "_cheapest_spec", lambda *args: {"blocked": True})
+
+        report = autopoint.claim_daily_points(client, repo="o/r")
+
+        assert report["action"] == "blocked"
+        assert report["changed"] is True
+        assert report["reaped"][0]["deleted"] is True
+
+    def test_reap_forgets_a_task_already_absent_without_mutating(self, task_api):
+        client, requests = task_api([403], pages=[{"total": 0, "tasks": []}])
+        with task_leases.new_lease(client.creds) as lease:
+            lease.remember(42)
+
+        reaped = autopoint.reap_leftovers(client)
+
+        assert len(reaped) == 1
+        assert reaped[0]["deleted"] is True
+        assert reaped[0]["changed"] is False
+        assert all(method == "GET" for method, _ in requests)
+        assert autopoint.reap_leftovers(client) == []
+
+    @pytest.mark.parametrize("keep", [False, True])
+    def test_reap_ignores_kept_running_and_unregistered_tasks(self, task_api, monkeypatch, keep):
+        from openi_bridge import exec_on_card, server
+
+        client, requests = task_api(["RUNNING", "RUNNING", "STOPPED", "STOPPED", "DELETED"])
+        created = []
+
+        def create_task(**kwargs):
+            created.append(kwargs["display_job_name"])
+            return {"id": 42}
+
+        def list_tasks(**kwargs):
+            return {"total": 2, "tasks": [
+                {"id": 42, "display_job_name": created[0], "status": "RUNNING"},
+                {"id": 43, "display_job_name": "autopoint-manual", "status": "RUNNING"},
+            ]}
+
+        def execute(code, timeout):
+            records = list(task_leases.lease_directory(client.creds).glob("*.json"))
+            assert bool(records) is (not keep)
+            assert autopoint.reap_leftovers(client) == []
+            assert all(method == "GET" for method, _ in requests)
+            return {"ok": True}
+
+        console = SimpleNamespace(wait_ready=lambda timeout: {"ready": True}, execute=execute)
+        monkeypatch.setattr(client, "create_task", create_task)
+        monkeypatch.setattr(client, "list_tasks", list_tasks)
+        monkeypatch.setattr(client, "debug_url", lambda _: "https://jupyter.test/lab")
+        monkeypatch.setattr(exec_on_card, "_resolve_spec", lambda *args: {
+            "spec_id": 229, "compute_source": "GCU", "cluster": "C2Net",
+        })
+        monkeypatch.setattr(exec_on_card, "JupyterConsole", lambda *args: nullcontext(console))
+        monkeypatch.setattr(server, "_client", lambda: nullcontext(client))
+
+        result = json.loads(server.openi_run_on_card("print(1)", repo="o/r", keep=keep))
+
+        assert result["ok"] is True, result
+        assert autopoint.reap_leftovers(client) == []
+        actions = [path for method, path in requests if method == "POST"]
+        if keep:
+            assert result["kept_task_id"] == 42
+            assert actions == []
+        else:
+            assert result["cleanup"]["deleted"] is True
+            assert actions == ["stop", "del"]
+
+    def test_reap_releases_lease_after_process_crash(self, task_api):
+        client, _ = task_api(["STOPPED"] * 4 + ["DELETED"])
+        directory = task_leases.lease_directory(client.creds)
+        directory.mkdir(parents=True)
+        job = """
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from openi_bridge.task_leases import open_lease
+with open_lease(Path(sys.argv[2]), create=True) as lease:
+    lease.remember(42)
+    os._exit(0)
+"""
+        subprocess.run(
+            [sys.executable, "-B", "-c", job, str(Path(autopoint.__file__).parents[1]),
+             str(directory / "record.json")],
+            check=True, timeout=10,
+        )
+
+        reaped = autopoint.reap_leftovers(client)
+
+        assert len(reaped) == 1
+        assert reaped[0]["task_id"] == 42
+        assert reaped[0]["deleted"] is True
+
+    @pytest.mark.parametrize("credentials", [
+        Credentials("https://another.test", "fixture-token"),
+        Credentials("https://openi.test", "another-token"),
+    ])
+    def test_reap_keeps_other_credentials_task_separate(self, task_api, credentials):
+        client, requests = task_api(["STOPPED"])
+        with task_leases.new_lease(credentials) as lease:
+            lease.remember(42)
+
+        assert autopoint.reap_leftovers(client) == []
+        assert requests == []
 
     @pytest.mark.parametrize(("credited", "action"), [(False, "pending"), (True, "claimed")])
     def test_claim_result_uses_points_ledger(
@@ -306,11 +433,11 @@ class TestCheapestSpec:
         assert queried == ["GCU", "MLU"]
 
     @pytest.mark.parametrize("entry", ["claim_daily_points", "run_on_card"])
-    def test_requested_source_respects_quota_before_launch(self, monkeypatch, entry):
+    def test_requested_source_respects_quota_before_launch(self, monkeypatch, entry, isolated_task_leases):
         from openi_bridge import exec_on_card
 
         client, queried = self._client({"GCU": self._options(230, 1, can_create_more=False)})
-        client.list_tasks = lambda **kwargs: {"tasks": []}
+        client.creds = Credentials("https://openi.test", "fixture-token")
 
         def create_task(**kwargs):
             pytest.fail("quota-blocked source should never reach task creation")
@@ -353,6 +480,85 @@ class TestTokenRedaction:
 
         exc = RuntimeError("plain failure")
         assert str(_redact(exc, "")) == "plain failure"
+
+    @pytest.mark.parametrize("status", [200, 403])
+    def test_jupyter_http_diagnostics_hide_the_token(self, monkeypatch, caplog, status):
+        from openi_bridge.exec_on_card import JupyterConsole
+
+        token = "fixture+notebook&credential"
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(status, json={})
+
+        client_class = httpx.Client
+        monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_class(
+            transport=httpx.MockTransport(respond), **kwargs,
+        ))
+
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            with JupyterConsole("https://jupyter.test", token) as console:
+                result = console.wait_ready(timeout=0)
+
+        request, = requests
+        assert request.url.params["token"] == token
+        assert "/api/status" in caplog.text and "?token=" not in caplog.text
+        assert token not in caplog.text and quote_plus(token) not in caplog.text
+        assert result["ready"] is (status == 200)
+        if status != 200:
+            assert "403" in result["error"] and "<redacted>" in result["error"]
+            assert token not in result["error"] and quote_plus(token) not in result["error"]
+
+    def test_http_request_logs_omit_signed_query_parameters(self, caplog):
+        import openi_bridge.exec_on_card  # install the transport log filter
+
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200))) as client:
+                client.get("https://objects.test/artifact", params={"Signature": "fixture-signature"})
+
+        assert "https://objects.test/artifact" in caplog.text
+        assert "fixture-signature" not in caplog.text
+
+    def test_websocket_diagnostics_hide_the_token(self, monkeypatch, caplog):
+        import websocket
+
+        from openi_bridge.exec_on_card import JupyterConsole
+
+        token = "fixture+notebook&credential"
+
+        class FakeSocket:
+            def __init__(self, url):
+                self.url = url
+
+            def send(self, payload):
+                pass
+
+            def settimeout(self, seconds):
+                pass
+
+            def recv(self):
+                raise OSError(f"disconnected at {self.url}")
+
+            def close(self):
+                pass
+
+        def connect(url, *, header, **kwargs):
+            assert httpx.URL(url).params["token"] == token
+            logging.getLogger("websocket").debug("%s", header[0])
+            return FakeSocket(url)
+
+        monkeypatch.setattr(websocket, "create_connection", connect)
+        with caplog.at_level(logging.DEBUG, logger="websocket"):
+            with JupyterConsole("https://jupyter.test", token) as console:
+                monkeypatch.setattr(console, "kernel_name", lambda: "python3")
+                monkeypatch.setattr(console, "request", lambda *args, **kwargs: {"id": "fixture-kernel"})
+                result = console.execute("print(1)", timeout=1)
+
+        assert result["ok"] is False
+        assert "/channels?token=<redacted>" in result["stdout"]
+        assert token not in result["stdout"] and quote_plus(token) not in result["stdout"]
+        assert any(record.getMessage() == "Authorization: token <redacted>" for record in caplog.records)
 
     def test_tls_is_verified_by_default(self):
         from openi_bridge.exec_on_card import _sslopt

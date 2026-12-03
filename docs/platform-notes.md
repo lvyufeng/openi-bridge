@@ -76,8 +76,8 @@
 - 文件上传：小文件走 `GET /upload/direct/get_upload_url` → `PUT` → `POST
   /upload/direct/complete_upload`；大于 64MB 走 `GET /upload/get_chunks` →
   `GET /upload/new_multipart` → 每片 `GET /upload/get_multipart_url` + `PUT` →
-  `POST /upload/complete_multipart`。实测 70MB 文件分片上传成功，重复上传会命中
-  `get_chunks` 的 `uploaded` 直接跳过（断点续传）。
+  `POST /upload/complete_multipart`。实测 70MB 文件分片上传成功。平台可能仅依据同名对象
+  存在就返回 `uploaded`，bridge 在流式比对完整内容后才报告 `already_present`。
 
 需要注意：
 
@@ -85,8 +85,9 @@
   或 `Content-Type` 都会返回 `SignatureDoesNotMatch`，所以这条请求只发文件体本身。
 - 数据集/模型名（`name`）只能是字母/数字/连字符/下划线/点，字母数字开头结尾；`alias`
   （中文展示名）只接受中文/字母/数字/连字符/下划线/点，且不含空格。
-- 分片的 md5 不是整文件 md5，而是「每个 64MB 分片取前 1MB」串起来算的值，与官方 openi
-  SDK 一致；`get_file_md5` 用错会导致续传判定失败。
+- 官方 openi SDK 用每片前 1 MB 的采样摘要。平台以提交的 `md5` 区分仍在上传的同名文件，
+  bridge 使用整文件 MD5，旧采样摘要创建的未完成会话会从首片重新上传。
+  [平台分片处理](https://openi.pcl.ac.cn/OpenI/aiforge/src/commit/019b4e6c84474ca12b0f04cb6ed58a01a0e6500f/services/subject_service/upload_service.go#L42)
 - 上传前会先查 `/storage/summary` 比对剩余配额；单账号默认 100GB。`/storage/summary`
   带 `subject_id` 时实测仍返回账号级汇总，所以按主体维度的剩余额度只能作参考。
 - 文件本身落在华为 OBS（`obs.cn-south-222.ai.pcl.cn`）上，是持久化存储：上传成功后

@@ -25,7 +25,7 @@ https://openi.pcl.ac.cn/docs/quickstart/resources.md 。实测的账户消耗流
     python -m openi_bridge.autopoint             # 今天没拿就补一次
     python -m openi_bridge.autopoint --status    # 只看今天拿了多少分
     python -m openi_bridge.autopoint --dry-run   # 打印将要做什么，不动算力
-    python -m openi_bridge.autopoint --reap      # 只回收遗留的 autopoint-* 任务
+    python -m openi_bridge.autopoint --reap      # 只回收本机登记的遗留任务
 
 相关环境变量：
 
@@ -47,11 +47,19 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from uuid import uuid4
 
+import httpx
+
+from . import task_leases
 from .client import COMPUTE_SOURCES as ALL_SOURCES
-from .client import DEFAULT_CLUSTER, TASK_TERMINAL_STATUSES, OpenIClient, dump
+from .client import (
+    DEFAULT_CLUSTER, TASK_TERMINAL_STATUSES, OpenIClient, OpenIError,
+    TaskCreationUnconfirmed, created_task_id, dump,
+)
 from .resources import POINT_ACTIONS
 
 BEIJING = timezone(timedelta(hours=8))
@@ -85,10 +93,8 @@ FREE_WINDOW_SECONDS = 6 * 60
 # 延迟，留窄了就会跨进下一个 6 分钟计费单位。这个值只影响 keep_seconds 的上限。
 BILLING_MARGIN_SECONDS = 45.0
 
-# 自动化创建的任务统一用这个前缀命名，方便只回收自己留下的任务。
+# 用前缀区分两种自动化任务，方便在人看的任务列表中识别。
 TASK_NAME_PREFIX = "autopoint"
-
-# 在卡上跑代码（exec_on_card）建的任务用这个前缀，回收时一并处理。
 EXEC_TASK_PREFIX = "openixec"
 
 # 1 分/卡时的规格，按"已经用真实镜像在 C2Net 上拉起过"的顺序优先尝试。
@@ -100,6 +106,8 @@ PREFERRED_SPECS: Sequence[tuple[str, int]] = (
 )
 
 RUNNING_STATUSES = {"RUNNING", "RUNNING_OR_STOPPED"}
+CREATE_LOOKUP_ATTEMPTS = 3
+CREATE_LOOKUP_INTERVAL = 1.0
 
 
 # --------------------------------------------------------------------- helpers
@@ -208,20 +216,6 @@ def daily_status(client: OpenIClient, day: Optional[str] = None) -> Dict[str, An
     }
 
 
-def _active_tasks(client: OpenIClient) -> List[Dict[str, Any]]:
-    """账号下还没结束的任务（含排队中）。"""
-    data = client.list_tasks(page=1, page_size=50)
-    rows = data.get("tasks") if isinstance(data, dict) else data
-    out = []
-    for item in rows or []:
-        task = item.get("task") if isinstance(item, dict) and "task" in item else item
-        if not isinstance(task, dict):
-            continue
-        if (task.get("status") or "").upper() not in TASK_TERMINAL_STATUSES:
-            out.append(task)
-    return out
-
-
 def _stop_and_delete(
     client: OpenIClient, task_id: Any, timeout: float = 60.0
 ) -> Dict[str, Any]:
@@ -236,6 +230,9 @@ def _stop_and_delete(
     stop, delete = results["stop"], results["del"]
     report: Dict[str, Any] = {
         "task_id": task_id,
+        "changed": delete["ok"] or (
+            stop["ok"] and stop.get("status_before") not in TASK_TERMINAL_STATUSES
+        ),
         "stopped": stop["ok"],
         "status_at_delete": stop.get("status", stop.get("status_at_timeout")),
         "status_confirmed_stopped": stop["ok"],
@@ -260,13 +257,87 @@ def _cleanup_ok(report: Mapping[str, Any]) -> bool:
     return report.get("deleted") is True
 
 
+def _forget_deleted_task(lease: task_leases.TaskLease, cleanup: Dict[str, Any]) -> None:
+    if _cleanup_ok(cleanup):
+        try:
+            lease.clear()
+        except OSError as exc:
+            cleanup["lease_error"] = str(exc)
+
+
+@contextmanager
+def _track_task(
+    client: OpenIClient, report: Dict[str, Any], *, keep: bool = False,
+) -> Iterator[tuple[task_leases.TaskLease | None, Callable[[str | int], None]]]:
+    """持有租约直至完成本次清理，并报告创建结果未知的情况。"""
+    task_id = None
+    with (nullcontext() if keep else task_leases.new_lease(client.creds)) as lease:
+        def remember(identity: str | int) -> None:
+            nonlocal task_id
+            task_id = identity
+            report["changed"] = True
+            if lease is not None:
+                lease.remember(identity)
+
+        try:
+            yield lease, remember
+        except TaskCreationUnconfirmed as exc:
+            if not report.get("changed"):
+                report["changed"] = None
+            report.update(creation_unconfirmed=True, task_name=exc.task_name)
+            raise
+        finally:
+            if task_id is not None and lease is not None:
+                cleanup = _stop_and_delete(client, task_id)
+                report["cleanup"] = cleanup
+                _forget_deleted_task(lease, cleanup)
+
+
+def _reap_task(client: OpenIClient, task_id: str | int) -> Dict[str, Any]:
+    try:
+        status = client._task_status(
+            task_id, verify_disappearance=True, deadline=time.monotonic() + 30,
+        )
+        if status is None or status == "DELETED":
+            return {"task_id": task_id, "changed": False, "del_attempted": False, "deleted": True}
+    except (OpenIError, httpx.RequestError):
+        pass  # 状态读取失败时仍尝试回收本机已登记的任务 ID。
+    return _stop_and_delete(client, task_id)
+
+
 def reap_leftovers(client: OpenIClient) -> List[Dict[str, Any]]:
-    """回收上一次自动化留下的、没被及时停掉的任务。"""
+    """回收本机有记录、且已无进程持有租约的临时任务。"""
     reaped = []
-    for task in _active_tasks(client):
-        name = (task.get("display_job_name") or "")
-        if name.startswith(TASK_NAME_PREFIX) or name.startswith(EXEC_TASK_PREFIX):
-            reaped.append(_stop_and_delete(client, task.get("id")))
+    for path in task_leases.lease_directory(client.creds).glob("*.json"):
+        intent = None
+        try:
+            with task_leases.open_lease(path) as lease:
+                if lease is None:
+                    continue
+                intent, task_id = lease.read()
+                lease_error = None
+                if task_id is None:
+                    if intent is None:
+                        continue
+                    task_id = client.find_created_task(intent.repo, intent.task_name)
+                    if task_id is None:
+                        raise OpenIError("平台尚未列出这次提交的任务，已保留记录以便重试。")
+                    try:
+                        lease.remember(task_id)
+                    except OSError as exc:
+                        lease_error = str(exc)
+                cleanup = _reap_task(client, task_id)
+                if lease_error:
+                    cleanup["lease_error"] = lease_error
+                reaped.append(cleanup)
+                _forget_deleted_task(lease, cleanup)
+        except (OSError, ValueError, OpenIError, httpx.RequestError) as exc:
+            error: Dict[str, Any] = {
+                "deleted": False, "delete_error": f"处理任务登记 {path.name} 失败：{exc}",
+            }
+            if intent is not None:
+                error.update(repo=intent.repo, task_name=intent.task_name)
+            reaped.append(error)
     return reaped
 
 
@@ -354,6 +425,90 @@ def _pick_repo(client: OpenIClient, repo: Optional[str] = None) -> Optional[str]
 # ----------------------------------------------------------------------- loop
 
 
+def _launch_task(
+    client: OpenIClient,
+    repo: str,
+    spec: Dict[str, Any],
+    *,
+    name_prefix: str = TASK_NAME_PREFIX,
+    job_type: str = "DEBUG",
+    lease: task_leases.TaskLease | None = None,
+) -> Dict[str, Any]:
+    """提交前登记唯一任务名，回执丢失时只查询这次提交。"""
+    name = f"{name_prefix[:11]}-{uuid4().hex[:24]}"
+    if lease is not None:
+        lease.prepare(task_leases.TaskIntent(repo, name))
+    try:
+        created = client.create_task(
+            repo=repo,
+            spec_id=spec["spec_id"],
+            compute_source=spec["compute_source"],
+            cluster=spec["cluster"],
+            job_type=job_type,
+            display_job_name=name,
+        )
+    except TaskCreationUnconfirmed:
+        for attempt in range(CREATE_LOOKUP_ATTEMPTS):
+            try:
+                task_id = client.find_created_task(repo, name)
+            except (OpenIError, httpx.RequestError):
+                break  # 留给后续回收再次核对。
+            if task_id is not None:
+                return {
+                    "task_id": task_id, "task_name": name, "create_response": {"id": task_id},
+                    "creation_recovered": True,
+                }
+            if attempt + 1 < CREATE_LOOKUP_ATTEMPTS:
+                time.sleep(CREATE_LOOKUP_INTERVAL)
+        raise
+    except Exception:
+        if lease is not None:
+            lease.clear()
+        raise
+    return {
+        "task_id": created_task_id(created),
+        "task_name": name,
+        "create_response": created,
+    }
+
+
+def _wait_for_running(
+    client: OpenIClient, task_id: Any, *, started: float, wait_seconds: float
+) -> Dict[str, Any]:
+    """等已创建的任务进入 RUNNING，保留最后的状态和读取错误。"""
+    report: Dict[str, Any] = {"reached_running": False, "status": None}
+    deadline = started + wait_seconds
+    read_errors = 0
+    while time.monotonic() < deadline:
+        try:
+            brief = client.task_brief(task_id)
+        except Exception as exc:  # noqa: BLE001
+            # 平台偶尔回 502，继续轮询并记录读取错误。
+            read_errors += 1
+            report["last_read_error"] = str(exc)
+            report["status_read_errors"] = read_errors
+        else:
+            if not isinstance(brief, Mapping):
+                report["error"] = "平台返回的任务状态格式无效。"
+                break
+            raw_status = brief.get("status")
+            if raw_status is not None and not isinstance(raw_status, str):
+                report["error"] = "平台返回的任务状态字段格式无效。"
+                break
+            status = (raw_status or "").upper()
+            report["status"] = status
+            if status in RUNNING_STATUSES:
+                report["reached_running"] = True
+                break
+            if status in TASK_TERMINAL_STATUSES:
+                break
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(3, remaining))
+    report["seconds"] = round(time.monotonic() - started, 1)
+    return report
+
+
 def launch_and_wait(
     client: OpenIClient,
     repo: str,
@@ -362,55 +517,12 @@ def launch_and_wait(
     name_prefix: str = TASK_NAME_PREFIX,
     job_type: str = "DEBUG",
 ) -> Dict[str, Any]:
-    """建任务并等它进入 RUNNING。
-
-    调用方负责清理（正常路径和异常路径都要停删）。排队与 PREPARING 不计费，
-    所以等待时间可以给得比 6 分钟长；一旦 RUNNING 就应该尽快停掉。
-    """
+    """建任务并返回任务 ID 与等待结果。"""
     started = time.monotonic()
-    name = f"{name_prefix}-{datetime.now(BEIJING).strftime('%H%M%S')}"
-    created = client.create_task(
-        repo=repo,
-        spec_id=spec["spec_id"],
-        compute_source=spec["compute_source"],
-        cluster=spec["cluster"],
-        job_type=job_type,
-        display_job_name=name,
+    report = _launch_task(client, repo, spec, name_prefix=name_prefix, job_type=job_type)
+    report.update(
+        _wait_for_running(client, report["task_id"], started=started, wait_seconds=wait_seconds)
     )
-    task_id = created.get("id") or created.get("task_id") or created.get("Id")
-    report: Dict[str, Any] = {
-        "task_id": task_id,
-        "task_name": name,
-        "create_response": created,
-        "reached_running": False,
-        "status": None,
-    }
-    if not task_id:
-        report["error"] = "创建任务后没有拿到任务 ID"
-        return report
-    deadline = started + wait_seconds
-    read_errors = 0
-    while time.monotonic() < deadline:
-        try:
-            brief = client.task_brief(task_id)
-        except Exception as exc:  # noqa: BLE001
-            # 平台偶尔回 502（实测遇到过），一次失败不能把整次等待判定为结束：
-            # 那会让调用方在任务还在排队时就放弃，随后拿不到 task_id 去做清理，
-            # 留下一个没人管的任务。这里退避重试，把状态读错当成"还没到"。
-            read_errors += 1
-            report["last_read_error"] = str(exc)
-            report["status_read_errors"] = read_errors
-            time.sleep(3)
-            continue
-        status = (brief.get("status") or "").upper()
-        report["status"] = status
-        if status in RUNNING_STATUSES:
-            report["reached_running"] = True
-            break
-        if status in TASK_TERMINAL_STATUSES:
-            break
-        time.sleep(3)
-    report["seconds"] = round(time.monotonic() - started, 1)
     return report
 
 
@@ -426,7 +538,8 @@ def claim_daily_points(
 ) -> Dict[str, Any]:
     """跑一遍"开任务 → RUNNING → 停止 → 删除"，拿当天的 10 分。
 
-    返回一个可序列化的报告；`changed` 表示这次是否真的动了算力。
+    返回一个可序列化的报告。`changed` 表示本次创建、停止或删除了任务，
+    建卡结果无法确认且没有确认其他变更时为 None。
     """
     compute_source = compute_source or os.getenv("OPENI_AUTOPOINT_SOURCE") or None
     if timeout is None:
@@ -434,6 +547,12 @@ def claim_daily_points(
 
     status = daily_status(client)
     report: Dict[str, Any] = {"status_before": status, "changed": False}
+    if not dry_run:
+        reaped = reap_leftovers(client)
+        if reaped:
+            report["reaped"] = reaped
+            report["changed"] = any(task.get("changed") for task in reaped)
+
     if status["compute_reward_claimed"] and not force:
         report.update(
             {
@@ -443,11 +562,6 @@ def claim_daily_points(
             }
         )
         return report
-
-    if not dry_run:
-        reaped = reap_leftovers(client)
-        if reaped:
-            report["reaped"] = reaped
 
     repo = _pick_repo(client, repo)
     if not repo:
@@ -469,79 +583,56 @@ def claim_daily_points(
     # 排队与 PREPARING 不计费（账单里的时长 = start_time..end_time），所以这里
     # 只限制等 RUNNING 的时间，不限制总时长；RUNNING 之后马上停，运行远小于 6 分钟。
     deadline = started + timeout
-    task_id: Optional[Any] = None
-    outcome: Dict[str, Any] = {}
-
     try:
-        name = f"{TASK_NAME_PREFIX}-{datetime.now(BEIJING).strftime('%H%M%S')}"
-        created = client.create_task(
-            repo=repo,
-            spec_id=spec["spec_id"],
-            compute_source=spec["compute_source"],
-            cluster=spec["cluster"],
-            job_type=job_type,
-            display_job_name=name,
-        )
-        task_id = created.get("id") or created.get("task_id") or created.get("Id")
-        report["task_id"] = task_id
-        report["create_response"] = created
-        if not task_id:
-            report.update({"ok": False, "action": "error", "reason": "创建任务后没有拿到任务 ID"})
-            return report
+        with _track_task(client, report) as (lease, remember):
+            launch = _launch_task(client, repo, spec, job_type=job_type, lease=lease)
+            task_id = launch["task_id"]
+            report["task_id"] = task_id
+            report["create_response"] = launch["create_response"]
+            if launch.get("creation_recovered"):
+                report.update(creation_recovered=True, task_name=launch["task_name"])
+            remember(task_id)
 
-        reached_running = False
-        last_status = None
-        while time.monotonic() < deadline:
-            brief = client.task_brief(task_id)
-            last_status = (brief.get("status") or "").upper()
-            if last_status in RUNNING_STATUSES:
-                reached_running = True
-                break
-            if last_status in TASK_TERMINAL_STATUSES:
-                break
-            time.sleep(3)
-        report["reached_running"] = reached_running
-        report["status_at_create"] = last_status
-        # 免费窗口从"任务真正 RUNNING"开始算，不是从建任务开始算：排队和
-        # PREPARING 都不计费，如果拿建任务的时刻当起点，队列一慢 remaining
-        # 就算成负数，keep_seconds 会被静默吞掉。
-        running_since = time.monotonic()
+            reached_running = False
+            last_status = None
+            while time.monotonic() < deadline:
+                brief = client.task_brief(task_id)
+                last_status = (brief.get("status") or "").upper()
+                if last_status in RUNNING_STATUSES:
+                    reached_running = True
+                    break
+                if last_status in TASK_TERMINAL_STATUSES:
+                    break
+                time.sleep(3)
+            report["reached_running"] = reached_running
+            report["status_at_create"] = last_status
+            # 免费窗口从"任务真正 RUNNING"开始算，不是从建任务开始算：排队和
+            # PREPARING 都不计费，如果拿建任务的时刻当起点，队列一慢 remaining
+            # 就算成负数，keep_seconds 会被静默吞掉。
+            running_since = time.monotonic()
 
-        if reached_running and keep_seconds > 0:
-            remaining = FREE_WINDOW_SECONDS - BILLING_MARGIN_SECONDS - (
-                time.monotonic() - running_since
-            )
-            kept = max(0.0, min(float(keep_seconds), remaining))
-            report["keep_seconds_requested"] = float(keep_seconds)
-            report["keep_seconds_actual"] = round(kept, 1)
-            report["keep_truncated"] = kept < float(keep_seconds)
-            if report["keep_truncated"]:
-                report["keep_note"] = (
-                    f"免费窗口只剩约 {remaining:.0f}s，keep_seconds 被压到 {kept:.0f}s；"
-                    f"再久就会进入下一个 6 分钟计费单位。"
+            if reached_running and keep_seconds > 0:
+                remaining = FREE_WINDOW_SECONDS - BILLING_MARGIN_SECONDS - (
+                    time.monotonic() - running_since
                 )
-            time.sleep(kept)
-        outcome = _stop_and_delete(client, task_id)
-        report["cleanup"] = outcome
+                kept = max(0.0, min(float(keep_seconds), remaining))
+                report["keep_seconds_requested"] = float(keep_seconds)
+                report["keep_seconds_actual"] = round(kept, 1)
+                report["keep_truncated"] = kept < float(keep_seconds)
+                if report["keep_truncated"]:
+                    report["keep_note"] = (
+                        f"免费窗口只剩约 {remaining:.0f}s，keep_seconds 被压到 {kept:.0f}s；"
+                        f"再久就会进入下一个 6 分钟计费单位。"
+                    )
+                time.sleep(kept)
         report["ran_seconds"] = round(time.monotonic() - started, 1)
     except Exception as exc:  # noqa: BLE001
         report.update({"ok": False, "action": "error", "reason": str(exc)})
-        if task_id:
-            outcome = _stop_and_delete(client, task_id)
-            report["cleanup"] = outcome
         return report
-    finally:
-        # 兜底：任何路径都不能把任务留在运行态。
-        if task_id and not outcome:
-            try:
-                report["cleanup"] = _stop_and_delete(client, task_id)
-            except Exception as exc:  # noqa: BLE001
-                report["cleanup_error"] = str(exc)
 
     report["status_after"] = daily_status(client)
-    report["changed"] = True
     report["ok"] = False
-    if not _cleanup_ok(outcome):
+    if not _cleanup_ok(report["cleanup"]):
         report.update(
             action="partial",
             reason="任务清理尚未确认，请检查 report.cleanup。",
@@ -626,7 +717,8 @@ def _print_human(report: Dict[str, Any]) -> None:
         print(f"回收        确认删除 {confirmed}/{len(reaped)} 个遗留任务")
         for task in reaped:
             if not _cleanup_ok(task):
-                print(f"回收未确认  #{task.get('task_id')} {task.get('delete_error') or ''}")
+                target = task.get("task_name") or f"#{task.get('task_id')}"
+                print(f"回收未确认  {target} {task.get('delete_error') or ''}")
         status = report.get("status") or {}
     else:
         status = report.get("status_before") or report

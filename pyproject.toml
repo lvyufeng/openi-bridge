@@ -1,6 +1,6 @@
 [project]
 name = "openi-bridge"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP server that opens and manages OpenI (启智社区) compute tasks"
 readme = "README.md"
 license = "MIT"

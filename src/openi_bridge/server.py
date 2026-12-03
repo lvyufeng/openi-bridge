@@ -1233,6 +1233,7 @@ def openi_upload_dataset_files(
 
     返回里每个文件带 mode（direct/multipart）与是否成功。数据集里会自带一个
     openi_resource.version，属于正常现象。
+    分片上传遇到已存在的同名文件时会核对完整内容，相同则标记 already_present。
     """
     entries = expand_upload_paths(paths, remote_dir=remote_dir)
     with _client() as client:
@@ -1255,7 +1256,8 @@ def openi_upload_model_files(
     remote_dir: 仓内前缀目录，例如 "v1"；留空则放在根目录。
     dry_run: True 时不联网，只回显清单与总量，先确认要传的就是这些。
 
-    大文件（>64MB）自动按 64MB 分片上传，可断点续传（重复调用会跳过已完成分片）。
+    大文件（>64MB）自动按 64MB 分片上传，可按整文件摘要断点续传。
+    已存在的同名文件经完整内容核对一致后标记 already_present。
     """
     entries = expand_upload_paths(paths, remote_dir=remote_dir)
     with _client() as client:
@@ -2176,7 +2178,7 @@ def openi_start_task_raw(repo: str, payload_json: str, dry_run: bool = True) -> 
     所以它默认 dry_run=True，只回显将要发送的请求体、不建任务；确认无误后传
     dry_run=False 才会真的创建（会开卡计费）。repo 必须是 owner/name 形式、请求体
     必须是非空 JSON 对象，这两条先挡住，避免把请求打到意外的路径上。
-    创建后用 openi_get_task 核对状态与镜像。
+    平台确认创建并返回任务 ID 后，可用 openi_get_task 核对状态与镜像。
     """
     if not _REPO_FULLNAME_RE.match(repo or ""):
         return dump({
@@ -2193,7 +2195,7 @@ def openi_start_task_raw(repo: str, payload_json: str, dry_run: bool = True) -> 
     if dry_run:
         return dump({"ok": True, "dry_run": True, "repo": repo, "payload": payload})
     with _client() as client:
-        result = client.post_json(f"/{repo}/ai_task/create", json_body=payload)
+        result = client.create_task_raw(repo, payload)
     return _ok(result, ok=True)
 @mcp.tool()
 @tool
@@ -2337,8 +2339,9 @@ def openi_run_on_card(
     repo: 代码仓 owner/name，留空自动选账号下第一个非空仓库。
     wait_seconds: 等 RUNNING 的最长秒数，默认 900；排队不计费，可以等久一点。
     exec_timeout: 单段代码执行上限秒数，默认 300。
-    keep: 跑完保留任务（不删），返回 Jupyter 地址供手动继续用；默认跑完即清理。
+    keep: 跑完保留任务，返回完整的 Jupyter 地址供手动继续用。默认跑完即清理，报告仅给出不带凭据的 Jupyter 服务位置。
     返回报告里的 result.stdout 就是代码的输出。
+    若建卡回执丢失且暂时查不到任务，报告会带 creation_unconfirmed、repo 和 task_name。
 
     注意：这个调用会阻塞到跑完（正常几十秒到几分钟）；同时只能有 1 个 running
     DEBUG 任务，保留任务（keep=True）会挡住其他任务创建。
@@ -2417,7 +2420,7 @@ def openi_autopoint_schedule() -> str:
             "cron_lines": cron,
             "notes": [
                 "令牌走 ~/.openi/token.json 或 OPENI_TOKEN，plist 里不用再塞令牌。",
-                "第二条 cron 是兜底：万一某次跑崩了，半小时内也会把 autopoint-* 任务停掉删掉。",
+                "第二条 cron 每半小时检查本机登记的遗留任务，并重试未确认的删除。",
                 "手动跑一次验证：python -m openi_bridge.autopoint --status",
             ],
         }

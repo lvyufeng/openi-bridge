@@ -33,12 +33,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
+import re
 import ssl
 import sys
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote, quote_plus, urlencode, urlsplit
 
 import httpx
 
@@ -47,7 +50,6 @@ from .client import DEFAULT_CLUSTER, OpenIClient, dump
 from . import autopoint
 
 # 自动化建的执行任务统一用这个前缀，避免和每日领分的 autopoint-* 混淆。
-# 定义放在 autopoint 里，回收逻辑（reap_leftovers）要认得它。
 EXEC_TASK_PREFIX = autopoint.EXEC_TASK_PREFIX
 
 READY_POLL_SECONDS = 8.0
@@ -57,6 +59,46 @@ DEBUG_URL_POLL_SECONDS = 5.0
 # 校验证书；确实握手失败时用 OPENI_TLS_INSECURE=1 显式放行，这样"不校验"是一个
 # 看得见的决定，而不是一个没人注意的默认值（token 和代码都要经过这条连接）。
 TLS_INSECURE_ENV = "OPENI_TLS_INSECURE"
+
+_TOKEN_IN_QUERY = re.compile(r"([?&]token=)[^&#\s\"']+", re.IGNORECASE)
+_TOKEN_IN_HEADER = re.compile(r"(Authorization:[ \t]*token[ \t]+)\S+", re.IGNORECASE)
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    forms = {secret, quote(secret, safe=""), quote_plus(secret)}
+    pattern = "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
+    return re.sub(pattern, "<redacted>", text)
+
+
+def _redact_diagnostic(text: str, secret: str = "") -> str:
+    text = _redact_secret(text, secret)
+    text = _TOKEN_IN_QUERY.sub(r"\1<redacted>", text)
+    return _TOKEN_IN_HEADER.sub(r"\1<redacted>", text)
+
+
+class _CredentialLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                arg.copy_with(userinfo=b"", query=None, fragment=None) if isinstance(arg, httpx.URL) else arg
+                for arg in record.args
+            )
+        message = record.getMessage()
+        redacted = _redact_diagnostic(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+# These libraries can log the authenticated URL before the task is cleaned up.
+_token_log_filter = _CredentialLogFilter("openi_bridge.jupyter_token")
+for _logger_name in ("httpx", "websocket"):
+    _logger = logging.getLogger(_logger_name)
+    if not any(getattr(f, "name", None) == _token_log_filter.name for f in _logger.filters):
+        _logger.addFilter(_token_log_filter)
 
 
 def _tls_insecure() -> bool:
@@ -80,9 +122,10 @@ def _redact(exc: BaseException, secret: str) -> BaseException:
     websocket-client 的报错经常带完整 URL，而 URL 上有一次性 token；这些文本会
     进 stdout / MCP transcript / 日志，所以必须在离开本模块之前处理掉。
     """
-    if not secret:
+    original = str(exc)
+    text = _redact_diagnostic(original, secret)
+    if text == original:
         return exc
-    text = str(exc).replace(secret, "<redacted>")
     try:
         return type(exc)(text)
     except Exception:  # noqa: BLE001 - 构造不出来的异常类型就退回通用异常
@@ -97,12 +140,9 @@ def split_debug_url(url: str) -> Tuple[str, str]:
     """
     if not url:
         return "", ""
-    base, _, query = url.strip().partition("?")
-    token = ""
-    for part in query.split("&"):
-        if part.startswith("token="):
-            token = part[len("token="):]
-            break
+    parsed = urlsplit(url.strip())
+    base = parsed._replace(query="", fragment="").geturl()
+    token = httpx.QueryParams(parsed.query).get("token", "")
     for suffix in ("/lab", "/tree", "/notebooks"):
         if base.endswith(suffix):
             base = base[: -len(suffix)]
@@ -185,10 +225,13 @@ class JupyterConsole:
             token = self._xsrf()
             if token:
                 headers["X-XSRFToken"] = token
-        response = self.client.request(
-            method, path, json=json_body, headers=headers, timeout=timeout
-        )
-        response.raise_for_status()
+        try:
+            response = self.client.request(
+                method, path, json=json_body, headers=headers, timeout=timeout
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise _redact(exc, self.token) from None
         text = response.text
         if not text.strip():
             return None
@@ -209,7 +252,7 @@ class JupyterConsole:
                 self.request("GET", "/api/status", timeout=20)
                 return {"ready": True, "seconds": round(time.monotonic() - started, 1)}
             except Exception as exc:  # noqa: BLE001
-                last_error = f"{type(exc).__name__}: {exc}"
+                last_error = _redact_diagnostic(f"{type(exc).__name__}: {exc}", self.token)
             if time.monotonic() >= deadline:
                 return {
                     "ready": False,
@@ -245,19 +288,15 @@ class JupyterConsole:
         kernel = self.request("POST", "/api/kernels", json_body={"name": name}, timeout=60)
         kernel_id = kernel.get("id") if isinstance(kernel, dict) else None
         if not kernel_id:
-            raise RuntimeError(f"创建内核失败：{kernel!r}")
+            raise RuntimeError(_redact_diagnostic(f"创建内核失败：{kernel!r}", self.token))
         try:
             ws_base = self.base.replace("https://", "wss://").replace("http://", "ws://")
             ws_url = f"{ws_base}/api/kernels/{kernel_id}/channels"
             headers: List[str] = []
             if self.token:
-                # token 走 header 而不是查询串：查询串会被 websocket-client 写进
-                # 异常文本，而那些文本会进入 result.stdout / report["error"]，
-                # 也就是 MCP transcript、终端回滚和 cron 日志。
+                # 同时兼容只接受认证头或只接受查询参数的 Jupyter 部署。
                 headers = [f"Authorization: token {self.token}"]
-                # 有些 Jupyter 部署只认查询串，header 不作为通用替代，所以同时
-                # 保留查询串形式（平台实测接受 header，见 README 的验证记录）。
-                ws_url += f"?token={self.token}"
+                ws_url += "?" + urlencode({"token": self.token})
             ws = websocket.create_connection(
                 ws_url,
                 timeout=timeout,
@@ -265,7 +304,11 @@ class JupyterConsole:
                 sslopt=_sslopt(self.base),
             )
             try:
-                return self._collect(ws, code, timeout)
+                result = self._collect(ws, code, timeout)
+                result["stdout"] = _redact_secret(result["stdout"], self.token)
+                if result["error"]:
+                    result["error"] = _redact_diagnostic(result["error"], self.token)
+                return result
             finally:
                 ws.close()
         except Exception as exc:
@@ -476,66 +519,72 @@ def run_on_card(
         report.update({"ok": True, "action": "dry_run", "planned": {"repo": repo, **spec}})
         return report
 
-    task_id: Optional[Any] = None
+    task_id: str | int | None = None
     debug_url = ""
+    token = ""
     try:
-        launch = autopoint.launch_and_wait(
-            client, repo, spec, wait_seconds, name_prefix=task_prefix, job_type=job_type
-        )
-        task_id = launch.get("task_id")
-        report["task"] = launch
-        if not task_id:
-            report["error"] = "创建任务后没有拿到任务 ID"
-            return report
-        if not launch.get("reached_running"):
-            report["error"] = (
-                f"任务在 {wait_seconds:.0f} 秒内没进入 RUNNING（当前状态 {launch.get('status')}）"
+        with autopoint._track_task(client, report, keep=keep) as (lease, remember):
+            started = time.monotonic()
+            launch = autopoint._launch_task(
+                client, repo, spec, name_prefix=task_prefix, job_type=job_type, lease=lease,
             )
-            return report
-
-        debug_url = _wait_debug_url(client, task_id)
-        report["debug_url"] = debug_url
-        if not debug_url:
-            report["error"] = "任务已 RUNNING 但拿不到 debug_url"
-            return report
-
-        base, token = split_debug_url(debug_url)
-        report["jupyter_host"] = base
-        with JupyterConsole(base, token) as console:
-            ready = console.wait_ready(ready_timeout)
-            report["console"] = ready
-            if not ready.get("ready"):
-                report["error"] = f"Jupyter 没在 {ready_timeout:.0f} 秒内就绪：{ready.get('error')}"
+            task_id = launch["task_id"]
+            report["task"] = launch
+            remember(task_id)
+            launch.update(
+                autopoint._wait_for_running(client, task_id, started=started, wait_seconds=wait_seconds)
+            )
+            if not launch.get("reached_running"):
+                report["error"] = launch.get("error") or (
+                    f"任务在 {wait_seconds:.0f} 秒内没进入 RUNNING（当前状态 {launch.get('status')}）"
+                )
                 return report
-            result = console.execute(code, exec_timeout)
-        report["result"] = result
-        report["ok"] = bool(result.get("ok"))
-        report["changed"] = True
-        return report
+
+            debug_url = _wait_debug_url(client, task_id)
+            if not debug_url:
+                report["error"] = "任务已 RUNNING 但拿不到 debug_url"
+                return report
+
+            base, token = split_debug_url(debug_url)
+            sanitized = urlsplit(base)
+            report["jupyter_host"] = _redact_secret(
+                sanitized._replace(netloc=sanitized.netloc.rsplit("@", 1)[-1]).geturl(), token,
+            )
+            with JupyterConsole(base, token) as console:
+                ready = console.wait_ready(ready_timeout)
+                report["console"] = ready
+                if not ready.get("ready"):
+                    report["error"] = f"Jupyter 没在 {ready_timeout:.0f} 秒内就绪：{ready.get('error')}"
+                    return report
+                result = console.execute(code, exec_timeout)
+            report["result"] = result
+            report["ok"] = bool(result.get("ok"))
+            return report
     except Exception as exc:  # noqa: BLE001
-        report["error"] = f"{type(exc).__name__}: {exc}"
+        report["error"] = _redact_diagnostic(f"{type(exc).__name__}: {exc}", token)
         return report
     finally:
-        if task_id and keep:
+        if task_id is not None and keep:
             report["kept_task_id"] = task_id
             if debug_url:
+                report["debug_url"] = debug_url
                 report["action"] = "kept"
                 report["note"] = (
                     "任务保留在运行中，拿 debug_url 打开 JupyterLab 继续用；"
                     "用完记得停掉并删除，否则按分钟计费。"
                 )
-        elif task_id:
-            cleanup = autopoint._stop_and_delete(client, task_id)
-            report["cleanup"] = cleanup
-            # 清理失败必须反映到 ok 上。只放在 report["cleanup"] 里的话，任何
-            # 只检查 ok 的调用方都会把"留下一个正在计费的任务"当成一次成功。
-            if not autopoint._cleanup_ok(cleanup):
-                report["ok"] = False
-                report["action"] = "cleanup_failed"
-                report["error"] = (
-                    "代码已执行，但任务没能确认清理干净，可能仍在运行并计费："
-                    f"{cleanup.get('delete_error') or cleanup.get('warning') or cleanup}"
-                )
+        cleanup = report.get("cleanup")
+        if cleanup is not None:
+            for key, value in cleanup.items():
+                if isinstance(value, str):
+                    cleanup[key] = _redact_diagnostic(value, token)
+        if cleanup is not None and not autopoint._cleanup_ok(cleanup):
+            report["ok"] = False
+            report["action"] = "cleanup_failed"
+            report["error"] = (
+                "任务清理未确认，可能仍在运行并计费。"
+                f"{cleanup.get('delete_error') or cleanup.get('warning') or cleanup}"
+            )
 
 
 def _read_code(args: argparse.Namespace) -> str:

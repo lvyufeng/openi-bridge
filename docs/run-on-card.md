@@ -27,4 +27,7 @@ python -m openi_bridge.exec_on_card --code "import torch; print(torch.cuda.is_av
 几秒的探测净消耗 0 分——实测在 GCU spec 229 上建任务、跑 `efsmi`、删除，余额前后都是
 4891.8 分。真正的成本是排队时间：实测这次从 create 到 RUNNING 等了 216 秒（排队不计费）。
 要长时间跑就用 `--keep` 保留任务，报告里会给出 Jupyter 地址，用完自己停掉删除，否则会
-持续计费；`autopoint --reap` 也会顺带回收遗留的 `openixec-*` 任务。
+持续计费。默认执行报告只给出不含凭据的服务位置。HTTP 请求日志省略 URL 查询串，WebSocket
+诊断会隐藏 Jupyter 令牌。`autopoint --reap` 只回收本机登记、没有进程在使用且未选择保留的临时任务。
+建卡回执丢失时会按唯一任务名反查。若报告出现 `creation_unconfirmed`，可以用里面的
+`repo` 和 `task_name` 在平台查找这次提交。

@@ -55,7 +55,7 @@ python -m openi_bridge.autopoint --status    # 只看今天拿了多少分
 python -m openi_bridge.autopoint --daily     # 列出每个每日项还剩多少分、用哪个工具做
 python -m openi_bridge.autopoint --dry-run   # 打印计划，不动算力
 python -m openi_bridge.autopoint             # 没拿到就补一次
-python -m openi_bridge.autopoint --reap      # 回收遗留的 autopoint-* 任务
+python -m openi_bridge.autopoint --reap      # 回收本机登记的遗留任务
 ~~~
 
 默认用已实测能拉起的 1 分/卡时规格（燧原 T20 spec 229、寒武纪 MLU290 spec 184、
@@ -64,6 +64,12 @@ python -m openi_bridge.autopoint --reap      # 回收遗留的 autopoint-* 任�
 排队和 `PREPARING` 不计费，所以等 RUNNING 可以等久一点（默认 900 秒）；一旦发现 RUNNING
 就立即停止，实际运行只有几秒。脚本带兜底：无论失败还是被中断，都会在 `finally` 里停掉
 并删除刚建的任务。
+
+临时任务在提交前把仓库和唯一任务名登记到 `~/.openi/task-leases/`。建卡回执超时时，工具
+在当前账号和仓库内反查这次提交。暂时查不到时会返回 `creation_unconfirmed` 并保留记录，
+后续领分或 `--reap` 会继续查。创建进程退出后，回收也会重试按 ID 删除尚未确认清理的任务，
+包括已经停止的任务。登记按端点和令牌区分。`--keep` 保留的任务和旧版本留下的任务仍需按
+任务 ID 手动清理。
 
 挂成每日定时任务（`openi_autopoint_schedule` 会直接返回下面这些内容）：
 

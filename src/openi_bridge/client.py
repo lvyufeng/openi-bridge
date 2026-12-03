@@ -97,13 +97,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import math
 import os
 import re
 import sys
 import time
 import uuid
-from typing import Any, Dict, List, Mapping, Optional
+from contextlib import contextmanager
+from typing import Any, BinaryIO, Dict, Iterator, List, Mapping, Optional
 
 import httpx
 
@@ -131,8 +131,6 @@ IN_MEMORY_DOWNLOAD_MAX_BYTES = int(
 # 超时，否则连接被静默挂住时调用方看不到任何反馈。
 DOWNLOAD_TIMEOUT = httpx.Timeout(30.0, read=120.0)
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
-# 平台算分片 md5 时每片只取前 1MB（见 _file_chunk_md5）。
-_MD5_SAMPLE_BYTES = 1024 * 1024
 # 默认请求超时（建仓、删仓这类慢接口会单独放宽）。
 DEFAULT_REQUEST_TIMEOUT = 30.0
 
@@ -295,28 +293,58 @@ class OpenIError(RuntimeError):
         self.payload = payload
 
 
-def _wrap(data: Any) -> Any:
-    """Unwrap the {code, msg, data} envelope used by the custom endpoints."""
-    if isinstance(data, Mapping) and "code" in data and "data" in data:
-        code = data.get("code")
-        if code not in (0, "0", None):
-            raise OpenIError(f"platform error {code}: {data.get('msg')}", payload=data)
-        return data["data"]
-    # 少数接口（例如 /ai_task/export2aimodel 的权限层）回的是大写信封
-    # {Code, Msg, Data}，同一个平台上两种拼法并存，这里一并拆掉。
-    if isinstance(data, Mapping) and "Code" in data and "Data" in data:
-        code = data.get("Code")
-        if code not in (0, "0", None):
-            raise OpenIError(f"platform error {code}: {data.get('Msg')}", payload=data)
-        return data["Data"]
+class TaskCreationUnconfirmed(OpenIError):
+    """The creation POST could have taken effect without a usable receipt."""
+
+    def __init__(self, repo: str, task_name: Any, cause: Exception) -> None:
+        super().__init__(
+            f"建卡结果未确认（{repo} {task_name or ''}）：{cause}",
+            status_code=getattr(cause, "status_code", None),
+            payload=getattr(cause, "payload", None),
+        )
+        self.repo = repo
+        self.task_name = task_name
+
+
+def _wrap(data: Any, *, check_business_code: bool = False) -> Any:
+    """Unwrap either envelope spelling and optionally check codes without data."""
+    if not isinstance(data, Mapping):
+        return data
+    success_codes = (0, "0") if check_business_code else (0, "0", None)
+    for code_key, msg_key, data_key in (("code", "msg", "data"), ("Code", "Msg", "Data")):
+        if code_key not in data or (data_key not in data and not check_business_code):
+            continue
+        code = data[code_key]
+        if code not in success_codes or (check_business_code and isinstance(code, bool)):
+            raise OpenIError(f"platform error {code}: {data.get(msg_key)}", payload=data)
+        if data_key in data:
+            return data[data_key]
     return data
 
 
-def _unwrap_text(response: httpx.Response) -> Any:
+def _unwrap_text(response: httpx.Response, *, require_json: bool = False) -> Any:
     try:
         return response.json()
-    except ValueError:
+    except ValueError as exc:
+        if require_json:
+            raise OpenIError("平台未返回有效的 JSON 响应。") from exc
         return response.text
+
+
+def _valid_response_id(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    return type(value) is int and value > 0
+
+
+def created_task_id(result: Any) -> str | int:
+    """Return the usable ID in a task creation response."""
+    if isinstance(result, Mapping):
+        for key in ("id", "task_id", "Id"):
+            task_id = result.get(key)
+            if _valid_response_id(task_id):
+                return task_id
+    raise OpenIError("建卡响应缺少有效的任务 ID。", payload=result)
 
 
 def validate_job_name(name: str) -> str:
@@ -357,25 +385,19 @@ def _file_type_for_api(path: str) -> Optional[str]:
     return mime_type
 
 
-def _file_chunk_md5(path: str, chunk_size: int = CHUNK_SIZE) -> str:
-    """平台用的不是整文件 md5，而是「每个 64MB 分片取前 1MB」串起来算的 md5。
-
-    这个约定来自官方 openi SDK 的 get_file_md5，和分片续传的判定绑定。
-    """
+def _multipart_checksums(source: BinaryIO) -> tuple[str, List[bytes]]:
+    """Hash the whole file for resume and each part to catch edits before PUT."""
     digest = hashlib.md5()
-    with open(path, "rb") as handle:
-        while True:
-            block = handle.read(chunk_size)
-            if not block:
-                break
-            digest.update(block[: _MD5_SAMPLE_BYTES])
-    return digest.hexdigest()
+    parts = []
+    for _, chunk in _iter_chunks(source):
+        digest.update(chunk)
+        parts.append(hashlib.sha256(chunk).digest())
+    return digest.hexdigest(), parts
 
 
-def _total_chunks(size: int, chunk_size: int = CHUNK_SIZE) -> int:
-    if size <= 0:
-        return 1
-    return math.ceil(size / chunk_size)
+def _multipart_file_state(source: BinaryIO) -> tuple[int, int, int]:
+    stat = os.fstat(source.fileno())
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def _uploaded_chunk_numbers(
@@ -418,20 +440,26 @@ def _uploaded_chunk_numbers(
     return numbers
 
 
-def _iter_chunks(path: str, chunk_size: int = CHUNK_SIZE, start_from: int = 1):
-    """按分片大小顺序读出 (分片号, 数据)。空文件会给出一片空数据。"""
-    if os.path.getsize(path) == 0:
-        yield 1, b""
-        return
+def _iter_chunks(source: BinaryIO, *, start_from: int = 1) -> Iterator[tuple[int, bytes]]:
+    """按分片大小顺序读出 (分片号, 数据)。"""
+    source.seek((start_from - 1) * CHUNK_SIZE)
     number = start_from
-    with open(path, "rb") as handle:
-        handle.seek((start_from - 1) * chunk_size)
-        while True:
-            data = handle.read(chunk_size)
-            if not data:
-                break
-            yield number, data
-            number += 1
+    while True:
+        data = source.read(CHUNK_SIZE)
+        if not data:
+            break
+        yield number, data
+        number += 1
+
+
+@contextmanager
+def _stream_hosted_file(url: str, label: str) -> Iterator[httpx.Response]:
+    with httpx.stream("GET", url, timeout=DOWNLOAD_TIMEOUT, follow_redirects=True) as response:
+        if response.status_code >= 400:
+            raise OpenIError(
+                f"下载失败 HTTP {response.status_code}：{label}", status_code=response.status_code,
+            )
+        yield response
 
 
 class _DownloadLimitExceeded(OpenIError):
@@ -658,11 +686,13 @@ class OpenIClient:
         params: Optional[Mapping[str, Any]] = None,
         json_body: Any = None,
         timeout: Optional[float] = None,
+        *,
+        check_business_code: bool = False,
     ) -> Any:
+        response = self.request("POST", path, params=params, json_body=json_body, timeout=timeout)
         return _wrap(
-            _unwrap_text(
-                self.request("POST", path, params=params, json_body=json_body, timeout=timeout)
-            )
+            _unwrap_text(response, require_json=check_business_code),
+            check_business_code=check_business_code,
         )
 
     def put_json(
@@ -699,6 +729,8 @@ class OpenIClient:
         params: Optional[Mapping[str, Any]] = None,
         data: Optional[Mapping[str, Any]] = None,
         timeout: Optional[float] = None,
+        *,
+        check_business_code: bool = False,
     ) -> Any:
         """POST 一个 application/x-www-form-urlencoded 请求。
 
@@ -706,8 +738,10 @@ class OpenIClient:
         传 JSON 体会被平台前置的反向代理直接 403。参数名按平台 Go 侧的字段名转
         蛇形：TaskId 写 task_id、FileListStr 写 file_list_str。
         """
+        response = self.request("POST", path, params=params, data=data, timeout=timeout)
         return _wrap(
-            _unwrap_text(self.request("POST", path, params=params, data=data, timeout=timeout))
+            _unwrap_text(response, require_json=check_business_code),
+            check_business_code=check_business_code,
         )
 
     # ------------------------------------------------------------------- users
@@ -1702,60 +1736,88 @@ class OpenIClient:
     def _complete_direct(self, subject_id: str, subject_type: str, names: List[str]) -> None:
         if not names:
             return
-        self.post_json(
+        self._confirm_upload(
             "/upload/direct/complete_upload",
             params={"subject_id": subject_id, "subject_type": SUBJECT_TYPES[subject_type]},
             json_body={"file_name_list": names},
         )
 
-    def _upload_multipart(self, subject_id: str, subject_type: str, entry: Mapping[str, Any]) -> None:
+    def _confirm_upload(
+        self, path: str, *, params: Mapping[str, Any], json_body: Any = None,
+    ) -> None:
+        response = self.request("POST", path, params=params, json_body=json_body)
+        receipt = _unwrap_text(response, require_json=True)
+        if not isinstance(receipt, Mapping) or not ("code" in receipt or "Code" in receipt):
+            raise OpenIError("上传登记响应缺少业务码。", payload=receipt)
+        _wrap(receipt, check_business_code=True)
+
+    def _verify_uploaded_file(
+        self, source: BinaryIO, subject_name: str, subject_type: str, name: str,
+    ) -> None:
+        parent_dir, _, file_name = name.rpartition("/")
+        url = self.file_download_url(subject_name, subject_type, file_name, parent_dir)
+        mismatch = f"远端已存在同名文件 {name}，内容与本地不一致。请选用新的文件名或目录。"
+        source.seek(0)
+        with _stream_hosted_file(url, name) as response:
+            for chunk in response.iter_bytes(DOWNLOAD_CHUNK_BYTES):
+                if source.read(len(chunk)) != chunk:
+                    raise OpenIError(mismatch)
+        if source.read(1):
+            raise OpenIError(mismatch)
+
+    def _upload_multipart(
+        self, subject_name: str, subject_id: str, subject_type: str, entry: Mapping[str, Any],
+    ) -> bool:
+        """Upload the file or return True after matching an existing object byte for byte."""
         name, path, size = entry["name"], entry["path"], entry["size"]
-        file_type = _file_type_for_api(path)
-        md5 = _file_chunk_md5(path)
-        chunks_info = self.get_json(
-            "/upload/get_chunks",
-            params={
-                "md5": md5,
-                "file_name": name,
-                "subject_id": subject_id,
+        changed = f"本地文件 {name} 在上传期间发生变化，请重新上传。"
+        with open(path, "rb") as source:
+            initial_state = _multipart_file_state(source)
+            md5, part_checksums = _multipart_checksums(source)
+            if source.tell() != size or initial_state[0] != size or _multipart_file_state(source) != initial_state:
+                raise OpenIError(changed)
+
+            # 平台按 MD5 区分未完成的同名分片会话。已完成的同名文件另行核对内容。
+            params: Dict[str, Any] = {
+                "md5": md5, "file_name": name, "subject_id": subject_id,
                 "subject_type": SUBJECT_TYPES[subject_type],
-            },
-        ) or {}
-        if chunks_info.get("uploaded"):
-            return
-        uuid = chunks_info.get("uuid")
-        if not uuid:
-            params = {
-                "md5": md5,
-                "file_name": name,
-                "subject_id": subject_id,
-                "subject_type": SUBJECT_TYPES[subject_type],
-                "size": size,
-                "total_chunk_counts": _total_chunks(size),
             }
-            if file_type:
-                params["file_type"] = file_type
-            new = self.get_json("/upload/new_multipart", params=params) or {}
-            uuid = new.get("uuid")
-            if not uuid:
-                raise OpenIError(f"创建分片上传失败：{name}")
-            uploaded_chunks: List[int] = []
-        else:
-            uploaded_chunks = _uploaded_chunk_numbers(chunks_info, _total_chunks(size), name)
-        # 只有"已经传完 1..N 连续一片前缀"才能用长度推下一个分片号。平台如果回的是
-        # 稀疏编号，按长度推导会跳过分片却照常 complete，得到一个内容损坏但报成功的
-        # 对象——所以上面先校验，这里只做单纯的续传续点。
-        start_from = (len(uploaded_chunks) + 1) if uploaded_chunks else 1
-        for number, chunk in _iter_chunks(path, start_from=start_from):
-            url_data = self.get_json(
-                "/upload/get_multipart_url",
-                params={"uuid": uuid, "chunk_number": number, "size": len(chunk)},
-            ) or {}
-            url = url_data.get("url")
-            if not url:
-                raise OpenIError(f"分片 {number} 上传地址获取失败：{name}")
-            self._put_to_url(url, chunk)
-        self.post_json("/upload/complete_multipart", params={"uuid": uuid})
+            chunks_info = self.get_json("/upload/get_chunks", params=params) or {}
+            if chunks_info.get("uploaded"):
+                self._verify_uploaded_file(source, subject_name, subject_type, name)
+                if _multipart_file_state(source) != initial_state:
+                    raise OpenIError(changed)
+                return True
+
+            total = len(part_checksums)
+            upload_uuid = chunks_info.get("uuid")
+            next_part = 1
+            if upload_uuid:
+                next_part += len(_uploaded_chunk_numbers(chunks_info, total, name))
+            else:
+                params.update(size=size, total_chunk_counts=total)
+                if file_type := _file_type_for_api(path):
+                    params["file_type"] = file_type
+                new = self.get_json("/upload/new_multipart", params=params) or {}
+                upload_uuid = new.get("uuid")
+                if not upload_uuid:
+                    raise OpenIError(f"创建分片上传失败：{name}")
+
+            for number, chunk in _iter_chunks(source, start_from=next_part):
+                if number > total or hashlib.sha256(chunk).digest() != part_checksums[number - 1]:
+                    raise OpenIError(changed)
+                url_data = self.get_json(
+                    "/upload/get_multipart_url",
+                    params={"uuid": upload_uuid, "chunk_number": number, "size": len(chunk)},
+                ) or {}
+                if not (url := url_data.get("url")):
+                    raise OpenIError(f"分片 {number} 上传地址获取失败：{name}")
+                self._put_to_url(url, chunk)
+                next_part = number + 1
+            if next_part != total + 1 or _multipart_file_state(source) != initial_state:
+                raise OpenIError(changed)
+            self._confirm_upload("/upload/complete_multipart", params={"uuid": upload_uuid})
+        return False
 
     def upload_files(
         self,
@@ -1814,7 +1876,7 @@ class OpenIClient:
             storage_warning = f"配额查询失败，已跳过：{exc}"
 
         results: List[Dict[str, Any]] = []
-        direct_names: List[str] = []
+        pending_direct: List[Dict[str, Any]] = []
         for entry in entries:
             record = {
                 "name": entry["name"],
@@ -1824,15 +1886,25 @@ class OpenIClient:
             try:
                 if record["mode"] == "direct":
                     self._upload_direct(subject_id, subject_type, entry)
-                    direct_names.append(entry["name"])
+                    pending_direct.append(record)
                 else:
-                    self._upload_multipart(subject_id, subject_type, entry)
-                record["ok"] = True
+                    if self._upload_multipart(subject_name, subject_id, subject_type, entry):
+                        record["already_present"] = True
+                    record["ok"] = True
             except Exception as exc:  # noqa: BLE001 - 逐文件汇报失败
                 record["ok"] = False
                 record["error"] = str(exc)
             results.append(record)
-        self._complete_direct(subject_id, subject_type, direct_names)
+        if pending_direct:
+            try:
+                names = [record["name"] for record in pending_direct]
+                self._complete_direct(subject_id, subject_type, names)
+            except Exception as exc:  # noqa: BLE001 - 保留同批已成功登记的分片文件结果
+                completion = {"ok": False, "error": str(exc)}
+            else:
+                completion = {"ok": True}
+            for record in pending_direct:
+                record.update(completion)
 
         succeeded = [r for r in results if r.get("ok")]
         failed = [r for r in results if not r.get("ok")]
@@ -1902,14 +1974,7 @@ class OpenIClient:
         os.makedirs(dest_dir, exist_ok=True)
         # 单个文件可能十几 GB，所以总时长不限，但每次读要有超时：否则连接被
         # 静默挂住时这里会一直卡着，MCP 调用方看不到任何反馈。
-        with httpx.stream(
-            "GET", url, timeout=DOWNLOAD_TIMEOUT, follow_redirects=True
-        ) as response:
-            if response.status_code >= 400:
-                raise OpenIError(
-                    f"下载失败 HTTP {response.status_code}：{file_name}",
-                    status_code=response.status_code,
-                )
+        with _stream_hosted_file(url, file_name) as response:
             written = _stream_to_file(
                 response.iter_bytes(DOWNLOAD_CHUNK_BYTES), dest_path, file_name,
                 max_bytes=max_bytes,
@@ -2409,13 +2474,17 @@ class OpenIClient:
             "/ai_task/export2dataset",
             params={"dataset_id": dataset_id, "id": task_id},
             data={"task_id": task_id, "file_list_str": files},
+            check_business_code=True,
         )
+        process_id = data.get("id") if isinstance(data, Mapping) else data
+        if not _valid_response_id(process_id):
+            raise OpenIError("数据集导出响应缺少有效的进程 ID（process_id）。", payload=data)
         return {
             "subject_type": "dataset",
             "subject_id": dataset_id,
             "task_id": task_id,
             "file_list": files,
-            "process_id": (data or {}).get("id") if isinstance(data, Mapping) else data,
+            "process_id": process_id,
         }
 
     def export_task_to_model(
@@ -2462,8 +2531,10 @@ class OpenIClient:
                 "task_id": task_id,
                 "file_list_str": files,
             },
+            check_business_code=True,
         )
-        data = data if isinstance(data, Mapping) else {}
+        if not isinstance(data, Mapping) or not _valid_response_id(data.get("process_id")):
+            raise OpenIError("模型库导出响应缺少有效的进程 ID（process_id）。", payload=data)
         return {
             "subject_type": "model",
             "subject_id": data.get("id") or name,
@@ -2598,9 +2669,12 @@ class OpenIClient:
             )
         return result
 
-    def list_tasks(self, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+    def list_tasks(self, page: int = 1, page_size: int = 20, *, q: Optional[str] = None) -> Dict[str, Any]:
         """GET /api/v1/ai_task/my_list - every task of the account."""
-        return self.get_json("/ai_task/my_list", params={"page": page, "page_size": page_size})
+        params: Dict[str, Any] = {"page": page, "page_size": page_size}
+        if q is not None:
+            params.update(q=q, pageSize=page_size)
+        return self.get_json("/ai_task/my_list", params=params)
 
     def repo_tasks(self, repo: str) -> Any:
         """Tasks that belong to one repo (owner/name)."""
@@ -2801,10 +2875,31 @@ class OpenIClient:
     def _account_has_task(self, task_id: Any, deadline: float) -> bool:
         """Confirm membership or absence in a complete account task listing."""
         target = str(task_id)
+        return any(str(task["id"]) == target for _, task in self._account_task_rows(deadline))
+
+    def find_created_task(self, repo: str, task_name: str) -> str | int | None:
+        """Find one exact name in the repo among the authenticated account's tasks."""
+        expected_repo = repo.casefold()
+        match = None
+        for item, task in self._account_task_rows(time.monotonic() + 30, q=task_name):
+            if task.get("display_job_name") != task_name:
+                continue
+            actual_repo = f"{item.get('owner_name', '')}/{item.get('repo_name', '')}"
+            if actual_repo.casefold() != expected_repo:
+                continue
+            if match is not None:
+                raise OpenIError(f"{repo} 下有多个名为 {task_name} 的任务，无法确认建卡结果。")
+            match = created_task_id(task)
+        return match
+
+    def _account_task_rows(
+        self, deadline: float, *, q: Optional[str] = None,
+    ) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any]]]:
         seen: set[str] = set()
         total = None
+        search = {"q": q} if q is not None else {}
         for page in range(1, MAX_LIST_PAGES + 1):
-            data = self.list_tasks(page=page, page_size=50)
+            data = self.list_tasks(page=page, page_size=50, **search)
             if not isinstance(data, Mapping):
                 break
             page_total = data.get("total")
@@ -2825,12 +2920,11 @@ class OpenIClient:
                 task_key = str(identity)
                 if identity is None or task_key in seen:
                     raise OpenIError("任务列表包含缺失或重复的任务 ID")
-                if task_key == target:
-                    return True
                 seen.add(task_key)
+                yield item, task
 
             if len(seen) == total:
-                return False
+                return
             if not rows or len(seen) > total or time.monotonic() >= deadline:
                 break
         raise OpenIError("未能完整核对账号的任务列表")
@@ -3069,12 +3163,35 @@ class OpenIClient:
         if extra:
             payload.update(extra)
 
-        result = self.post_json(f"/{repo}/ai_task/create", json_body=payload)
-        if isinstance(result, dict):
-            result.setdefault("_request_payload", payload)
-            result.setdefault("_image_source", image_source)
-            result.setdefault("_branch_name", payload.get("branch_name"))
-            result.setdefault("_branch_source", branch_source)
+        result = self.create_task_raw(repo, payload)
+        result.setdefault("_request_payload", payload)
+        result.setdefault("_image_source", image_source)
+        result.setdefault("_branch_name", payload.get("branch_name"))
+        result.setdefault("_branch_source", branch_source)
+        return result
+
+    def create_task_raw(self, repo: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Submit a task creation payload and require a successful response with an ID."""
+        task_name = payload.get("display_job_name")
+        try:
+            response = self.request("POST", f"/{repo}/ai_task/create", json_body=payload)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise
+        except httpx.RequestError as exc:
+            raise TaskCreationUnconfirmed(repo, task_name, exc) from exc
+        except OpenIError as exc:
+            if exc.status_code is not None and (exc.status_code == 408 or exc.status_code >= 500):
+                raise TaskCreationUnconfirmed(repo, task_name, exc) from exc
+            raise
+        try:
+            receipt = _unwrap_text(response, require_json=True)
+        except OpenIError as exc:
+            raise TaskCreationUnconfirmed(repo, task_name, exc) from exc
+        result = _wrap(receipt, check_business_code=True)
+        try:
+            created_task_id(result)
+        except OpenIError as exc:
+            raise TaskCreationUnconfirmed(repo, task_name, exc) from exc
         return result
 
 
