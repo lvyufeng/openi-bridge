@@ -337,6 +337,21 @@ def _valid_response_id(value: Any) -> bool:
     return type(value) is int and value > 0
 
 
+def legacy_task_id(task_id: str | int) -> str:
+    """Keep legacy string identifiers while accepting numeric creation receipts."""
+    if not _valid_response_id(task_id):
+        raise ValueError("task_id 须为正整数或非空字符串")
+    return str(task_id)
+
+
+def numeric_task_id(task_id: str | int) -> int:
+    """The OpenI 4 remote APIs require a positive integer."""
+    value = legacy_task_id(task_id)
+    if not value.isascii() or not value.isdecimal() or int(value) <= 0:
+        raise ValueError("task_id 须为正整数或对应的数字字符串")
+    return int(value)
+
+
 def created_task_id(result: Any) -> str | int:
     """Return the usable ID in a task creation response."""
     if isinstance(result, Mapping):
@@ -645,7 +660,7 @@ class OpenIClient:
         if not self.creds.has_token:
             raise OpenIError(
                 "NO_TOKEN: 没有找到启智令牌。请在 https://openi.pcl.ac.cn/user/settings/applications "
-                "生成令牌，然后设置 OPENI_TOKEN 环境变量，或执行 openi login。"
+                "生成令牌，然后设置 OPENI_TOKEN 环境变量，或执行 openi-bridge login。"
             )
         headers = {"Authorization": f"Bearer {self.creds.token}"}
         # 少数接口（建仓、删仓）在平台上要跑几十秒，允许调用方单独放宽超时。
@@ -1614,9 +1629,13 @@ class OpenIClient:
     def subject_info(self, subject_name: str, subject_type: str) -> Dict[str, Any]:
         """数据集/模型的详情，含 uuid(id) 与当前账号是否有写权限。
 
-        subject_type 取 "dataset" 或 "model"；subject_name 是 owner/name。
+        subject_type 取 "dataset" 或 "model"；subject_name 为 owner/name 时
+        按名称查询（dataset_name / aimodel_name），传资源 UUID（不含斜杠）时
+        按 id 查询（dataset_id / aimodel_id）。
         """
         path, param = subject_endpoint(subject_type)
+        if "/" not in subject_name:
+            param = "dataset_id" if subject_type == "dataset" else "aimodel_id"
         return self.get_json(path, params={param: subject_name})
 
     def subject_id(self, subject_name: str, subject_type: str) -> str:
@@ -2185,7 +2204,7 @@ class OpenIClient:
         if not self.creds.has_token:
             raise OpenIError(
                 "NO_TOKEN: 没有找到启智令牌。请在 https://openi.pcl.ac.cn/user/settings/applications "
-                "生成令牌，然后设置 OPENI_TOKEN 环境变量，或执行 openi login。"
+                "生成令牌，然后设置 OPENI_TOKEN 环境变量，或执行 openi-bridge login。"
             )
         auth = base64.b64encode(f"openi:{self.creds.token}".encode()).decode()
         headers = {
@@ -2669,11 +2688,35 @@ class OpenIClient:
             )
         return result
 
-    def list_tasks(self, page: int = 1, page_size: int = 20, *, q: Optional[str] = None) -> Dict[str, Any]:
-        """GET /api/v1/ai_task/my_list - every task of the account."""
+    def list_tasks(
+        self,
+        page: int = 1,
+        page_size: int = 20,
+        *,
+        q: Optional[str] = None,
+        job_type: Optional[str] = None,
+        phase: Optional[List[str]] = None,
+        exclude_phase: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """GET /api/v1/ai_task/my_list - every task of the account.
+
+        job_type / phase / exclude_phase 按平台原名作为重复查询参数过滤任务。
+        phase / exclude_phase 的多个取值逐项重复同名参数传给平台；无值
+        （None、空字符串、空列表）会被过滤，默认请求与 q 行为保持不变。
+        """
         params: Dict[str, Any] = {"page": page, "page_size": page_size}
         if q is not None:
             params.update(q=q, pageSize=page_size)
+        if job_type is not None and str(job_type).strip():
+            params["job_type"] = job_type
+        for key, values in (("phase", phase), ("exclude_phase", exclude_phase)):
+            if isinstance(values, str):
+                values = [values]
+            selected = [
+                value for value in (values or []) if value is not None and str(value).strip()
+            ]
+            if selected:
+                params[key] = selected
         return self.get_json("/ai_task/my_list", params=params)
 
     def repo_tasks(self, repo: str) -> Any:
@@ -2785,7 +2828,13 @@ class OpenIClient:
         wait_seconds: float = 30.0,
         interval: float = 2.0,
     ) -> Dict[str, Any]:
-        """Send a task action and confirm its effect with a fresh status read."""
+        """Send a task action and confirm its effect with a fresh status read.
+
+        OpenI 4.0.0 may restart a task by creating a new one. TRAIN tasks are
+        rejected before any write (use openi_task_clone); when the response
+        carries a different task ID, polling follows that new ID and the report
+        exposes source_task_id, new_task_id and the tracking task_id.
+        """
         if action not in _TASK_ACTION_EXPECTED:
             raise ValueError(f"unsupported action: {action}")
 
@@ -2803,6 +2852,19 @@ class OpenIClient:
             record_read_error(exc)
         report["status_before"] = status
 
+        if action == "restart":
+            job_type = self._task_job_type(task_id)
+            if job_type == "TRAIN":
+                raise OpenIError(
+                    f"TRAIN 任务（id={task_id}）不能使用 restart 原地重启；"
+                    "OpenI 4.0.0 请改用 openi_task_clone 克隆任务后运行。"
+                )
+            if job_type not in ("DEBUG", "ONLINEINFERENCE"):
+                raise OpenIError(
+                    f"任务（id={task_id}）的 job_type 为 {job_type or '未知'}，"
+                    "OpenI 4.0.0 只允许 restart 类型为 DEBUG 或 ONLINEINFERENCE 的任务。"
+                )
+
         # 启智对已删除的任务也可能返回 403。先确认该任务确实在账号列表中，
         # 之后才能用它从列表消失区分删除与无权读取。
         listed_before = False
@@ -2813,6 +2875,26 @@ class OpenIClient:
                 record_read_error(exc)
 
         report["payload"] = self.task_action(action, task_id)
+        tracked_id = task_id
+        follows_new_task = False
+        if action == "restart":
+            new_task_id = task_id
+            payload_id = None
+            if isinstance(report["payload"], Mapping):
+                for key in ("id", "task_id", "Id"):
+                    candidate = report["payload"].get(key)
+                    if _valid_response_id(candidate):
+                        payload_id = candidate
+                        break
+            if payload_id is not None and str(payload_id) != str(task_id):
+                new_task_id = payload_id
+                tracked_id = payload_id
+                follows_new_task = True
+            report.update(
+                source_task_id=task_id,
+                new_task_id=new_task_id,
+                task_id=tracked_id,
+            )
         deadline = time.monotonic() + budget
         delay = max(0.1, float(interval))
         max_delay = max(delay, 10.0)
@@ -2821,16 +2903,17 @@ class OpenIClient:
             report["polls"] += 1
             try:
                 status = self._task_status(
-                    task_id, verify_disappearance=listed_before, deadline=deadline
+                    tracked_id, verify_disappearance=listed_before, deadline=deadline
                 )
             except (OpenIError, httpx.RequestError) as exc:
                 record_read_error(exc)
             else:
                 confirmed = status in _TASK_ACTION_EXPECTED[action]
                 if action == "restart":
-                    confirmed = confirmed and saw_terminal
-                    if status in TASK_TERMINAL_STATUSES and status != "DELETED":
-                        saw_terminal = True
+                    if not follows_new_task:
+                        confirmed = confirmed and saw_terminal
+                        if status in TASK_TERMINAL_STATUSES and status != "DELETED":
+                            saw_terminal = True
                 elif status is None:
                     confirmed = True
                 if confirmed:
@@ -2852,6 +2935,19 @@ class OpenIClient:
         report.update(status_at_timeout=status, error=error)
         return report
 
+    def _task_job_type(self, task_id: Any) -> Optional[str]:
+        """Read a task's job type; older responses may omit the field."""
+        detail = self.task(task_id)
+        if not isinstance(detail, Mapping):
+            return None
+        nested = detail.get("task") if isinstance(detail.get("task"), Mapping) else {}
+        for source in (nested, detail):
+            for key in ("job_type", "JobType", "jobType", "task_type", "TaskType"):
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip().upper()
+        return None
+
     def _task_status(
         self, task_id: Any, *, verify_disappearance: bool = False, deadline: float = 0.0
     ) -> Optional[str]:
@@ -2866,7 +2962,7 @@ class OpenIClient:
                     return None
             raise
         if isinstance(brief, Mapping):
-            for key in ("status", "Status", "task_status", "TaskStatus"):
+            for key in ("phase", "status", "Status", "task_status", "TaskStatus"):
                 value = brief.get(key)
                 if isinstance(value, str) and value.strip():
                     return value.strip().upper()

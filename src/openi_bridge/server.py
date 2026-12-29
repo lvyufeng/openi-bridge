@@ -25,6 +25,8 @@ from .client import (
     OpenIError,
     dump,
     expand_upload_paths,
+    legacy_task_id as _legacy_task_id,
+    numeric_task_id,
     summarize_spec,
     summarize_task_template,
     template_image_url,
@@ -62,7 +64,7 @@ mcp = _Server(
         "（模板自带代码仓/分支/启动文件/数据集挂载），openi_list_compute_resources 看平台"
         "在线的算力中心与卡型。在线推理任务（job_type=ONLINEINFERENCE）用 openi_start_task "
         "建，容器里的服务监听 8000 端口，RUNNING 之后用 openi_task_service_url 取对外地址。"
-        "通过 openi login 或 OPENI_TOKEN 登录。openi_accounts 查看已存账号，"
+        "通过 openi-bridge login 或 OPENI_TOKEN 登录。openi_accounts 查看已存账号，"
         "业务工具传 whoami 用户名或序号只影响本次调用。"
         "需幂等提交时用 openi_task_create，回执丢失先用 openi_task_create_retrieve。"
         "已有调试任务用 openi_task_remote_shell 跑命令，openi_task_remote_upload 或 "
@@ -76,6 +78,13 @@ mcp = _Server(
         "openi_task_loss 看训练 loss 曲线。训练产物要长期留存就用 "
         "openi_task_export_to_dataset / openi_task_export_to_model 把它导成数据集或模型库，"
         "openi_task_export_progress 查导出进度。"
+        "新版工具可先用 openi_task_preflight 预检，用 openi_task_monitor 监控、"
+        "openi_task_diagnose 诊断、openi_task_wait 等待；openi_task_batch 仅变更操作"
+        "（stop/restart/delete）与 openi_task_clone 克隆须显式传 confirm=true 才执行，"
+        "query 查询无需确认。新版发现与资源工具"
+        "（任务类型、规格、余额、组织、仓库、数据集、模型）及 Notebook 工具"
+        "（openi_notebook_list / openi_notebook_info / openi_notebook_upload / "
+        "openi_notebook_download / openi_notebook_run、openi_task_remote_exec）也已提供。"
     ),
 )
 
@@ -113,9 +122,9 @@ def tool(fn: Any) -> Any:
 
     用法与原写法等价，只是把样板挪到一处：
 
-        mcp.tool()(tool(openi_x))   # 等价于下面两行装饰器叠加
+        mcp.tool()(tool(example_tool))   # 等价于下面两行装饰器叠加
         @tool
-        def openi_x(...) -> str:
+        def example_tool(...) -> str:
             with _client() as client:
                 ...
             return dump({...})
@@ -125,7 +134,9 @@ def tool(fn: Any) -> Any:
     """
     import functools
 
-    fn = auth.account_tool(fn)
+    # The schedule embeds the selector for a future run, without logging in now.
+    if fn.__name__ != "openi_autopoint_schedule":
+        fn = auth.account_tool(fn)
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> str:
@@ -162,6 +173,9 @@ def _bounded_ok(report: Any) -> dict[str, Any]:
 MAX_LIST_LIMIT = 200
 MAX_LIST_PAGE = 1000
 MAX_LIST_PAGE_SIZE = 100
+# 数据集/模型文件清单接口平台允许单页 1000 行，这是唯一例外；其余列表接口仍按
+# 公共上限 100 校验，避免把大的响应一次塞给模型。
+MAX_SUBJECT_LIST_PAGE_SIZE = 1000
 MAX_PAGES = 50
 
 
@@ -178,6 +192,7 @@ def _check_pagination(
     page: Optional[int] = None,
     page_size: Optional[int] = None,
     pages: Optional[int] = None,
+    max_page_size: int = MAX_LIST_PAGE_SIZE,
 ) -> None:
     """校验分页参数，越界就报错而不是把请求发出去。
 
@@ -200,9 +215,9 @@ def _check_pagination(
     if page_size is not None:
         if isinstance(page_size, bool) or not isinstance(page_size, int):
             raise _InputError(f"page_size 必须是整数：{page_size!r}")
-        if not 1 <= page_size <= MAX_LIST_PAGE_SIZE:
+        if not 1 <= page_size <= max_page_size:
             raise _InputError(
-                f"page_size 必须在 1-{MAX_LIST_PAGE_SIZE} 之间：{page_size}。"
+                f"page_size 必须在 1-{max_page_size} 之间：{page_size}。"
                 f"平台对更大的值会静默退回默认条数。"
             )
     if pages is not None:
@@ -410,6 +425,10 @@ def openi_estimate_runtime(
     compute_sources: 要估算的算力类型，默认覆盖全部（GPU / NPU / GCU / MLU /
         DCU / ILUVATAR-GPGPU / METAX-GPGPU / BIREN-GPU）。
     """
+    from decimal import Decimal
+
+    from .planning import hourly_points
+
     sources = compute_sources or list(COMPUTE_SOURCES)
     balance: Optional[float] = None
     rows: list[dict[str, Any]] = []
@@ -421,16 +440,21 @@ def openi_estimate_runtime(
         for spec in ((info.get("specs") or {}).get("all")) or []:
             slim = summarize_spec(spec)
             price = slim.get("price_per_card_hour")
+            cards = slim.get("card_count")
+            rate = None
+            if price is not None and (cards or source.upper() == "CPU"):
+                rate = hourly_points(price, cards if cards is not None else 0)
             row = {
                 "compute_source": source,
                 "spec_id": slim.get("spec_id"),
                 "card_type": slim.get("card_type"),
-                "card_count": slim.get("card_count"),
-                "price_per_hour": price,
+                "card_count": cards,
+                "price_per_card_hour": price,
+                "price_per_hour": float(rate) if rate is not None else None,
             }
-            if balance is not None and price:
-                blocks = int(balance // (price * 0.1))  # 每块 6 分钟
-                hours = round(blocks * 0.1, 1)
+            if balance is not None and rate:
+                blocks = int(Decimal(str(balance)) * 10 // rate)
+                hours = blocks / 10
                 row["hours"] = hours
                 row["days"] = round(hours / 24, 1)
                 row["blocks_of_6min"] = blocks
@@ -1203,7 +1227,7 @@ def openi_create_model(
 def openi_data_subject_info(subject: str, subject_type: str = "dataset") -> str:
     """查询数据集/模型库的详情，主要是拿到 UUID 和是否有写权限。
 
-    subject: 全名 owner/name，例如 alice/my-dataset。
+    subject: 全名 owner/name 或资源 UUID。
     subject_type: dataset（数据集）或 model（模型库）。
     返回的 id 用作 openi_start_task 的 dataset_uuid_str / pretrain_model_id_str。
     """
@@ -1413,7 +1437,7 @@ def openi_list_subject_files(
     page_size: 每次最多 1000 行，一般不用改。
     用来在 openi_pull_dataset / openi_pull_model 之前确认要拉哪些文件。
     """
-    _check_pagination(page_size=page_size)
+    _check_pagination(page_size=page_size, max_page_size=MAX_SUBJECT_LIST_PAGE_SIZE)
     with _client() as client:
         page = client.subject_files(subject, subject_type, parent_dir, marker, page_size) or {}
     rows = [
@@ -1521,8 +1545,9 @@ def openi_pull_model(
                      dry_run, overwrite, max_bytes, max_files)
 @mcp.tool()
 @tool
-def openi_get_task(task_id: str) -> str:
+def openi_get_task(task_id: str | int) -> str:
     """按任务 ID 查询任务详情（状态、资源、时长等）。"""
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         detail = client.task(task_id)
         if not isinstance(detail, dict):
@@ -1542,16 +1567,22 @@ def openi_get_task(task_id: str) -> str:
     return _ok(detail, ok=True)
 @mcp.tool()
 @tool
-def openi_list_tasks(page: int = 1, page_size: int = 20) -> str:
-    """列出当前账号的全部计算任务（跨所有代码仓）。"""
+def openi_list_tasks(
+    page: int = 1, page_size: int = 20, query: str = "", job_type: str | None = None,
+    phase: list[str] | str | None = None, exclude_phase: list[str] | str | None = None,
+) -> str:
+    """跨仓按名称、任务类型、阶段或排除阶段筛选。阶段可填字符串或字符串列表。"""
     _check_pagination(page=page, page_size=page_size)
+    filters = {"q": query, "job_type": job_type, "phase": phase, "exclude_phase": exclude_phase}
     with _client() as client:
-        data = client.list_tasks(page=page, page_size=page_size)
+        data = client.list_tasks(page=page, page_size=page_size, **{k: v for k, v in filters.items() if v})
     if not isinstance(data, dict):
         return dump({"ok": True, "tasks": data})
     slim = []
     for item in data.get("tasks", []):
-        task = item.get("task", item) if isinstance(item, dict) else {}
+        if not isinstance(item, dict):
+            continue
+        task = item.get("task", item)
         if not isinstance(task, dict):
             continue
         slim.append(
@@ -1559,13 +1590,14 @@ def openi_list_tasks(page: int = 1, page_size: int = 20) -> str:
                 "id": task.get("id"),
                 "display_job_name": task.get("display_job_name"),
                 "job_type": task.get("job_type"),
-                "status": task.get("status"),
+                "phase": task.get("phase") or item.get("phase"),
+                "status": task.get("status") or item.get("status") or task.get("phase") or item.get("phase"),
                 "compute_source": task.get("compute_source"),
                 "card_type": task.get("acc_card_type"),
                 "cluster": task.get("cluster"),
                 "created_unix": task.get("created_unix"),
                 "duration": task.get("formatted_duration"),
-                "repo": item.get("repo_alias") if isinstance(item, dict) else None,
+                "repo": task.get("repo_full_name") or item.get("repo_full_name") or item.get("repo_alias"),
             }
         )
     return dump(
@@ -1584,8 +1616,10 @@ def openi_list_repo_tasks(repo: str) -> str:
     """列出某个代码仓（owner/name）下的全部计算任务。
 
     优先用仓级接口 /{owner}/{repo}/ai_task；该接口对部分令牌会返回 403，
-    此时退回到账号级 /ai_task/my_list 再按仓名过滤，结果里会带 fallback 标记。
+    此时分页查询账号任务并按仓名筛选。truncated=true 表示仍有未核对的页。
     """
+    if not _REPO_FULLNAME_RE.fullmatch(repo):
+        raise _InputError("repo 请填 owner/name")
     with _client() as client:
         try:
             tasks = client.repo_tasks(repo)
@@ -1593,26 +1627,53 @@ def openi_list_repo_tasks(repo: str) -> str:
         except OpenIError as exc:
             if exc.status_code != 403:
                 raise
-            name = repo.split("/")[-1]
-            data = client.list_tasks(page=1, page_size=100)
-            matched = [
-                item
-                for item in (data.get("tasks") or [])
-                if isinstance(item, dict)
-                and (item.get("repo_alias") in (name, repo) or item.get("repo_name") in (name, repo))
-            ]
-            return dump(
-                {
-                    "ok": True,
-                    "repo": repo,
-                    "fallback": "repo 级接口返回 403，已用账号级任务列表按仓名过滤",
-                    "tasks": matched,
-                }
-            )
+            matched = []
+            seen = set()
+            truncated = True
+            for page in range(1, MAX_PAGES + 1):
+                data = client.list_tasks(page=page, page_size=MAX_LIST_PAGE_SIZE)
+                if not isinstance(data, dict) or data.get("page", page) != page:
+                    break
+                rows = data.get("tasks")
+                if not isinstance(rows, list):
+                    break
+                total = data.get("total")
+                known_total = type(total) is int and total >= 0
+                before = len(seen)
+                for item in rows:
+                    if not isinstance(item, dict):
+                        continue
+                    task = item.get("task", item)
+                    if not isinstance(task, dict):
+                        continue
+                    identity = task.get("id") or item.get("id")
+                    key = str(identity) if identity else json.dumps(item, sort_keys=True)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    full = task.get("repo_full_name") or item.get("repo_full_name")
+                    owner = task.get("repo_owner_name") or item.get("repo_owner_name") or item.get("owner_name")
+                    short = task.get("repo_name") or item.get("repo_name") or item.get("repo_alias")
+                    if not full and short:
+                        full = short if "/" in short or not owner else f"{owner}/{short}"
+                    if full in (repo, repo.split("/")[-1]):
+                        matched.append(item)
+                if known_total and len(seen) >= total:
+                    truncated = len(seen) != total
+                    break
+                if not known_total and len(rows) < MAX_LIST_PAGE_SIZE:
+                    truncated = False
+                    break
+                if len(seen) == before:
+                    break
+            return dump({
+                "ok": True, "repo": repo, "truncated": truncated, "tasks": matched,
+                "fallback": "仓级接口返回 403，已分页筛选账号任务。仅有仓库短名时按短名匹配。",
+            })
 @mcp.tool()
 @tool
 def openi_task_logs(
-    task_id: str,
+    task_id: str | int,
     repo: Optional[str] = None,
     lines: int = 200,
     order: str = "desc",
@@ -1630,6 +1691,7 @@ def openi_task_logs(
     node_id: 多机任务里指定节点。
     file_name: 训练任务里指定日志文件名。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         logs = client.task_log(
             task_id,
@@ -1643,26 +1705,29 @@ def openi_task_logs(
     return dump({"ok": True, "logs": logs})
 @mcp.tool()
 @tool
-def openi_task_resource_usage(task_id: str) -> str:
+def openi_task_resource_usage(task_id: str | int) -> str:
     """查看任务当前的算力占用（卡数、CPU、内存、耗时）。"""
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         usage = client.task_resource_usage(task_id)
     return dump({"ok": True, "resource_usage": usage})
 @mcp.tool()
 @tool
-def openi_task_debug_url(task_id: str, repo: Optional[str] = None) -> str:
+def openi_task_debug_url(task_id: str | int, repo: Optional[str] = None) -> str:
     """获取调试任务的 Jupyter / SSH 访问入口。"""
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         return dump({"ok": True, "debug": client.debug_url(task_id, repo=repo)})
 @mcp.tool()
 @tool
-def openi_task_visualize_url(task_id: str) -> str:
+def openi_task_visualize_url(task_id: str | int) -> str:
     """获取训练任务的 TensorBoard 可视化入口。"""
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         return dump({"ok": True, "visualize": client.visualize_url(task_id)})
 @mcp.tool()
 @tool
-def openi_task_service_url(task_id: str) -> str:
+def openi_task_service_url(task_id: str | int) -> str:
     """获取在线推理（ONLINEINFERENCE）任务的对外服务地址。
 
     返回里的 url 就是可以直接访问的地址（形如 https://<hex>.mlunotebook.openi.org.cn），
@@ -1672,11 +1737,12 @@ def openi_task_service_url(task_id: str) -> str:
     code 99（"The service is loading"），等一会儿再调用即可；容器里的服务必须
     监听 8000 端口，否则这个地址连不上。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         return dump({"ok": True, "service": client.service_url(task_id)})
 @mcp.tool()
 @tool
-def openi_task_events(task_id: str) -> str:
+def openi_task_events(task_id: str | int) -> str:
     """看一个任务的调度事件时间线，用来定位“为什么排队 / 为什么失败”。
 
     平台按“分配节点 → 拉镜像 → 建容器 → 启动 → 结束”逐步记录，每条含
@@ -1684,23 +1750,25 @@ def openi_task_events(task_id: str) -> str:
     Started / Killing / Exit）、timestamp（UTC）与 action。任务长期卡在 WAITING、
     被抢占、镜像拉不动或异常退出时，这里能看出卡在哪一步、为什么。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         data = client.task_operation_profile(task_id)
     events = data.get("events") if isinstance(data, dict) else data
     return dump({"ok": True, "task_id": task_id, "events": events})
 @mcp.tool()
 @tool
-def openi_task_nodes(task_id: str) -> str:
+def openi_task_nodes(task_id: str | int) -> str:
     """列出任务实际跑在哪些节点上（多机任务会有多条）。
 
     返回每个节点 {id, log_file_name}；配合 openi_task_logs 的 node_id 可以分别
     读取各节点的日志。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         return dump({"ok": True, "task_id": task_id, "nodes": client.task_node_info(task_id)})
 @mcp.tool()
 @tool
-def openi_task_output_dir(task_id: str, parent_dir: str = "") -> str:
+def openi_task_output_dir(task_id: str | int, parent_dir: str = "") -> str:
     """**一次一层**地列任务输出目录（不递归；要全量用 openi_task_output_files）。
 
     适合逐个目录地看结构：根目录有哪些子目录和文件，再进某个子目录继续看。
@@ -1712,6 +1780,7 @@ def openi_task_output_dir(task_id: str, parent_dir: str = "") -> str:
     （平台字段 status=1），通常要等一两分钟才会变成 ready=true 并列出文件
     （status=0）。刚结束查不到文件时，隔一会儿重试，别当成任务没有输出。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         data = client.task_output(task_id, parent_dir=parent_dir)
     out = data.get("output") if isinstance(data, dict) else {}
@@ -1733,7 +1802,7 @@ def openi_task_output_dir(task_id: str, parent_dir: str = "") -> str:
     )
 @mcp.tool()
 @tool
-def openi_task_output_files(task_id: str) -> str:
+def openi_task_output_files(task_id: str | int) -> str:
     """**一次拿全**任务输出的所有文件（递归，含子目录里的）。
 
     和 openi_task_output_dir 的区别：那个一次只列一层，这个一次列完。产物多、
@@ -1744,6 +1813,7 @@ def openi_task_output_files(task_id: str) -> str:
     openi_task_export_to_model 的 files 取值。刚跑完时同样要等平台索引完成
     （见 openi_task_output_dir 的说明），列表为空不代表没有输出。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         data = client.task_output_all(task_id)
     out = data.get("output") if isinstance(data, dict) else {}
@@ -1758,7 +1828,7 @@ def openi_task_output_files(task_id: str) -> str:
 @mcp.tool()
 @tool
 def openi_task_download_output(
-    task_id: str,
+    task_id: str | int,
     file_name: str,
     parent_dir: str = "",
     save_to: Optional[str] = None,
@@ -1774,6 +1844,7 @@ def openi_task_download_output(
     小文件（几 MB 以内）不带 save_to 直接读进来最省事；大文件务必给 save_to
     让它流式落盘。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         payload = client.task_output_download(
             task_id, file_name, parent_dir=parent_dir, save_to=save_to
@@ -1781,7 +1852,7 @@ def openi_task_download_output(
     return dump({"ok": True, "task_id": task_id, "file_name": file_name, **payload})
 @mcp.tool()
 @tool
-def openi_task_download_output_archive(task_id: str, save_to: str, max_bytes: Optional[int] = None) -> str:
+def openi_task_download_output_archive(task_id: str | int, save_to: str, max_bytes: Optional[int] = None) -> str:
     """把任务的整个输出目录打成一个 zip 下到本地（产物多时比逐个文件拉省事）。
 
     task_id: 任务号。
@@ -1792,6 +1863,7 @@ def openi_task_download_output_archive(task_id: str, save_to: str, max_bytes: Op
     任务没有产物时平台会回一个空的 zip（约 22 字节），那是正常结果不是错误；
     下载前后可以用 openi_task_output_files 核对清单。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         payload = client.task_output_download_all(
             task_id, save_to=save_to, max_bytes=max_bytes
@@ -1800,7 +1872,7 @@ def openi_task_download_output_archive(task_id: str, save_to: str, max_bytes: Op
 @mcp.tool()
 @tool
 def openi_task_download_log(
-    task_id: str,
+    task_id: str | int,
     save_to: Optional[str] = None,
     max_bytes: Optional[int] = None,
 ) -> str:
@@ -1813,24 +1885,26 @@ def openi_task_download_log(
     max_bytes: 自定义上限。给 save_to 时它是硬上限（超了立即中止，不落盘）；
       不给 save_to 时它是内存里的截断上限。
     """
+    task_id = _legacy_task_id(task_id)
     limit = max_bytes if (max_bytes is not None or save_to) else 256 * 1024
     with _client() as client:
         payload = client.task_log_download(task_id, save_to=save_to, max_bytes=limit)
     return dump({"ok": True, "task_id": task_id, **payload})
 @mcp.tool()
 @tool
-def openi_task_loss(task_id: str) -> str:
+def openi_task_loss(task_id: str | int) -> str:
     """读取训练任务的 loss 曲线（epoch / loss 序列）。
 
     任务没上报 loss 时返回空列表；这是平台侧记录的曲线，训练脚本没按平台方式
     输出 loss 时会为空。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         data = client.task_loss(task_id)
     return dump({"ok": True, "task_id": task_id, "loss": data})
 @mcp.tool()
 @tool
-def openi_task_export_to_dataset(task_id: str, dataset: str, files: list[str]) -> str:
+def openi_task_export_to_dataset(task_id: str | int, dataset: str, files: list[str]) -> str:
     """把任务输出文件搬进一个已有的数据集（训练产物落库的第一条路）。
 
     训练跑完的输出（ckpt、metrics、生成语料）默认只活在该任务的输出目录里，
@@ -1845,6 +1919,7 @@ def openi_task_export_to_dataset(task_id: str, dataset: str, files: list[str]) -
 
     导出是异步的：返回里的 process_id 喂给 openi_task_export_progress 查进度。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         info = client.subject_info(dataset, "dataset")
         dataset_id = info.get("id") if isinstance(info, dict) else None
@@ -1855,7 +1930,7 @@ def openi_task_export_to_dataset(task_id: str, dataset: str, files: list[str]) -
 @mcp.tool()
 @tool
 def openi_task_export_to_model(
-    task_id: str,
+    task_id: str | int,
     name: str,
     files: list[str],
     alias: Optional[str] = None,
@@ -1877,6 +1952,7 @@ def openi_task_export_to_model(
 
     导出是异步的：返回里的 process_id 喂给 openi_task_export_progress 查进度。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         result = client.export_task_to_model(
             task_id,
@@ -2206,7 +2282,7 @@ def openi_start_task_raw(repo: str, payload_json: str, dry_run: bool = True) -> 
     return _ok(result, ok=True)
 @mcp.tool()
 @tool
-def openi_stop_task(task_id: str, wait_seconds: float = 30.0) -> str:
+def openi_stop_task(task_id: str | int, wait_seconds: float = 30.0) -> str:
     """停止任务并释放算力，回读确认任务已进入终态。
 
     平台的停止接口一受理就返回成功，任务本身还要走一段 STOPPING 才真正停。所以
@@ -2214,26 +2290,29 @@ def openi_stop_task(task_id: str, wait_seconds: float = 30.0) -> str:
     超时返回 ok=false 和 status_at_timeout。若任务仍在 RUNNING，可以用 openi_get_task
     继续确认是否释放了算力。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         return dump(client.task_action_verified("stop", task_id, wait_seconds=wait_seconds))
 @mcp.tool()
 @tool
-def openi_restart_task(task_id: str, wait_seconds: float = 60.0) -> str:
-    """重启一个已停止的任务，并回读确认状态真的变了。
+def openi_restart_task(task_id: str | int, wait_seconds: float = 60.0) -> str:
+    """重启已停止的调试或在线推理任务。训练任务请用 openi_task_clone。
 
-    从已结束状态进入排队、准备或运行时即可确认重启。wait_seconds 是请求受理后的
-    轮询窗口，超时返回最后观测到的状态。
+    跟踪平台返回的 new_task_id，source_task_id 为原任务。wait_seconds 是轮询窗口。
+    超时请先查询新任务的状态，避免重复提交。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         return dump(client.task_action_verified("restart", task_id, wait_seconds=wait_seconds))
 @mcp.tool()
 @tool
-def openi_delete_task(task_id: str, wait_seconds: float = 30.0) -> str:
+def openi_delete_task(task_id: str | int, wait_seconds: float = 30.0) -> str:
     """删除任务（不可恢复），并回读确认任务确实消失了。
 
     任务需先处于已停止状态，否则平台可能拒绝。确认任务已删除或明确不存在时返回
     ok=true。wait_seconds 是请求受理后的轮询窗口，超时返回最后观测到的状态。
     """
+    task_id = _legacy_task_id(task_id)
     with _client() as client:
         return dump(client.task_action_verified("del", task_id, wait_seconds=wait_seconds))
 @mcp.tool()
@@ -2368,70 +2447,50 @@ def openi_run_on_card(
     return dump(report)
 @mcp.tool()
 @tool
-def openi_autopoint_schedule() -> str:
-    """给出把"每日自动领积分"挂到系统定时任务上的现成配置。
-
-    返回 launchd（macOS）plist 与 crontab（Linux/macOS）两套写法，以及对应的
-    命令路径（就是当前这个 Python 解释器）。把 plist 存到
-    ~/Library/LaunchAgents/cn.openi.autopoint.plist 后 `launchctl load` 即可。
-    """
-    import sys
+def openi_autopoint_schedule(whoami: str | int | None = None) -> str:
+    """生成 launchd 和 crontab 配置。指定账号后，领取和回收命令都会保留 --whoami。"""
+    import plistlib
 
     python = sys.executable
     cwd = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    label = "cn.openi.autopoint"
+    args = [python, "-m", "openi_bridge.autopoint"]
+    account = []
+    if whoami is not None:
+        name = str(whoami)
+        if isinstance(whoami, bool) or not name.strip() or name.startswith("-"):
+            raise _InputError("whoami 必须是用户名或账号序号")
+        account = ["--whoami", name]
+        label += "." + hashlib.sha256(name.encode()).hexdigest()[:12]
+    if any(re.search(r"[\x00-\x1f]", part) for part in [cwd, *args, *account]):
+        raise _InputError("路径和账号不能包含换行或控制字符")
     log = os.path.expanduser("~/Library/Logs/openi-autopoint.log")
-    # plist 是 XML：路径里的 & 或 < 会让文件解析失败，先转义。
-    def _xml(text: str) -> str:
-        return (
-            text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        )
+    plist = plistlib.dumps({
+        "Label": label,
+        "ProgramArguments": [*args, "--json", *account],
+        "WorkingDirectory": cwd,
+        "StartCalendarInterval": {"Hour": 9, "Minute": 5},
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }, sort_keys=False).decode()
 
-    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>cn.openi.autopoint</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{_xml(python)}</string>
-    <string>-m</string>
-    <string>openi_bridge.autopoint</string>
-    <string>--json</string>
-  </array>
-  <key>WorkingDirectory</key><string>{_xml(cwd)}</string>
-  <key>StartCalendarInterval</key>
-  <dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>5</integer></dict>
-  <key>StandardOutPath</key><string>{_xml(log)}</string>
-  <key>StandardErrorPath</key><string>{_xml(log)}</string>
-</dict>
-</plist>
-"""
-    # cron 行是 shell 语法，路径必须转义：工作目录或解释器路径里带空格
-    # （macOS 上很常见，例如 "Application Support"）会让整行命令拆错，
-    # 定时任务静默跑成一个不存在的命令。
-    q_cwd = shlex.quote(cwd)
-    q_python = shlex.quote(python)
-    cron = (
-        f"5 9 * * * cd {q_cwd} && {q_python} -m openi_bridge.autopoint --json "
-        f">> ~/.openi/autopoint.log 2>&1\n"
-        f"*/30 * * * * cd {q_cwd} && {q_python} -m openi_bridge.autopoint --reap "
-        f">> ~/.openi/autopoint.log 2>&1"
-    )
-    return dump(
-        {
-            "ok": True,
-            "python": python,
-            "working_directory": cwd,
-            "plist_path": "~/Library/LaunchAgents/cn.openi.autopoint.plist",
-            "launchd_plist": plist,
-            "cron_lines": cron,
-            "notes": [
-                "令牌走 ~/.openi/token.json 或 OPENI_TOKEN，plist 里不用再塞令牌。",
-                "第二条 cron 每半小时检查本机登记的遗留任务，并重试未确认的删除。",
-                "手动跑一次验证：python -m openi_bridge.autopoint --status",
-            ],
-        }
-    )
+    def cron_line(schedule: str, flag: str) -> str:
+        command = f"cd {shlex.quote(cwd)} && {shlex.join([*args, flag, *account])}"
+        # Cron processes percent signs before passing the command to the shell.
+        command = command.replace("%", r"\%")
+        return f"{schedule} {command} >> ~/.openi/autopoint.log 2>&1"
+
+    return dump({
+        "ok": True, "python": python, "working_directory": cwd,
+        "plist_path": f"~/Library/LaunchAgents/{label}.plist",
+        "launchd_plist": plist,
+        "cron_lines": cron_line("5 9 * * *", "--json") + "\n" + cron_line("*/30 * * * *", "--reap"),
+        "notes": [
+            "令牌由 ~/.openi/token.json 或 OPENI_TOKEN 提供。",
+            "第二条 cron 每半小时检查本机登记的遗留任务，并重试未确认的删除。",
+            "手动验证请运行 " + shlex.join([*args, "--status", *account]),
+        ],
+    })
 
 
 @mcp.tool()
@@ -2444,84 +2503,94 @@ def openi_accounts(switch: str | int | None = None) -> str:
 @mcp.tool()
 @v4.sdk_tool
 def openi_task_remote_shell(
-    task_id: int, command: str, cwd: str | None = None,
+    task_id: int | str, command: str, cwd: str | None = None,
     timeout: float = 300, ready_timeout: float = 30, output_limit: int = 1048576,
 ) -> str:
     """在运行中的 DEBUG 或在线推理任务上执行独立 Shell 命令，返回输出和退出状态。cwd 只作用于本次。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_remote_shell", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
 def openi_task_remote_upload(
-    task_id: int, path: str, target: str | None = None,
+    task_id: int | str, path: str, target: str | None = None,
     overwrite: bool = False, ready_timeout: float = 30,
 ) -> str:
     """把本地单文件 path 上传到运行中任务的 Jupyter 根目录下相对路径 target。上限 100 MB，默认不覆盖。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_remote_upload", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
 def openi_task_remote_download(
-    task_id: int, path: str, target: str | None = None,
+    task_id: int | str, path: str, target: str | None = None,
     overwrite: bool = False, ready_timeout: float = 30,
 ) -> str:
     """下载运行中任务的单文件。path 相对 Jupyter 根目录，target 为本地文件名。上限 100 MB，默认不覆盖。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_remote_download", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
-def openi_task_kernel_list(task_id: int, ready_timeout: float = 30) -> str:
+def openi_task_kernel_list(task_id: int | str, ready_timeout: float = 30) -> str:
     """列出运行中任务的 Jupyter Kernel 和各自状态。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_kernel_list", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
 def openi_task_kernel_create(
-    task_id: int, name: str | None = None, cwd: str | None = None, ready_timeout: float = 30,
+    task_id: int | str, name: str | None = None, cwd: str | None = None, ready_timeout: float = 30,
 ) -> str:
     """创建持久 Python Kernel，返回 kernel_id。name 为 kernelspec，cwd 为初始工作目录。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_kernel_create", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
-def openi_task_kernel_info(task_id: int, kernel_id: str, ready_timeout: float = 30) -> str:
+def openi_task_kernel_info(task_id: int | str, kernel_id: str, ready_timeout: float = 30) -> str:
     """查看指定持久 Kernel 的状态。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_kernel_info", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
 def openi_task_kernel_run(
-    task_id: int, kernel_id: str, code: str, timeout: float = 300,
+    task_id: int | str, kernel_id: str, code: str, timeout: float = 300,
     ready_timeout: float = 30, output_limit: int = 1048576,
 ) -> str:
     """在指定 Kernel 中串行运行 Python 代码，保留变量和工作目录。超时后先查状态，避免重复执行。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_kernel_run", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
-def openi_task_kernel_interrupt(task_id: int, kernel_id: str, ready_timeout: float = 30) -> str:
+def openi_task_kernel_interrupt(task_id: int | str, kernel_id: str, ready_timeout: float = 30) -> str:
     """请求中断指定 Kernel 的执行，保留会话。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_kernel_interrupt", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
-def openi_task_kernel_restart(task_id: int, kernel_id: str, ready_timeout: float = 30) -> str:
+def openi_task_kernel_restart(task_id: int | str, kernel_id: str, ready_timeout: float = 30) -> str:
     """重启指定 Kernel，清空内存中的变量。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_kernel_restart", **locals())
 
 
 @mcp.tool()
 @v4.sdk_tool
-def openi_task_kernel_delete(task_id: int, kernel_id: str, ready_timeout: float = 30) -> str:
+def openi_task_kernel_delete(task_id: int | str, kernel_id: str, ready_timeout: float = 30) -> str:
     """关闭指定 Kernel 并释放内存。计算任务仍在运行，结束计费还需停任务。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("task_kernel_delete", **locals())
 
 
@@ -2543,7 +2612,7 @@ def openi_image_list(
 @mcp.tool()
 @v4.sdk_tool
 def openi_image_save(
-    task_id: int, image_name: str, description: str, framework: str, python_version: str,
+    task_id: int | str, image_name: str, description: str, framework: str, python_version: str,
     confirm_public: bool = False, framework_version: str | None = None,
     cuda_version: str | None = None, cann_version: str | None = None,
     dtk_version: str | None = None, operation_system: str | None = None,
@@ -2551,6 +2620,7 @@ def openi_image_save(
     topics: str | None = None,
 ) -> str:
     """将运行中的 DEBUG 环境保存为公开镜像。确认没有令牌、私有数据和权重后才可传 confirm_public=true。"""
+    task_id = numeric_task_id(task_id)
     return v4.invoke("image_save", **locals())
 
 
@@ -2590,6 +2660,31 @@ def openi_task_create(
 def openi_task_create_retrieve(idempotency_key: str) -> str:
     """按原幂等键找回 openi_task_create 的创建记录和任务 ID。只查询，不会重复提交。"""
     return v4.invoke("task_create_retrieve", **locals())
+
+
+def _register_v4_tools() -> None:
+    from . import (
+        catalog,
+        diagnostics,
+        notebooks,
+        operations,
+        planning,
+        recipes,
+        sync,
+        watch,
+    )
+
+    for module in (catalog, diagnostics, notebooks, operations, planning, recipes, sync, watch):
+        for name in module.__all__:
+            if not name.startswith("openi_") or name in globals():
+                continue
+            wrapped = v4.sdk_tool(getattr(module, name))
+            wrapped.__module__ = __name__
+            mcp.tool()(wrapped)
+            globals()[name] = wrapped
+
+
+_register_v4_tools()
 
 
 def main() -> None:

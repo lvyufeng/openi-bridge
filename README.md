@@ -21,7 +21,7 @@
 - **数据**：建数据集/模型库、上传（>64MB 自动分片续传）、检索、拉回本地
 - **积分**：每日算力积分自动领取（零净消耗），可挂定时任务
 
-共 **102 个工具**，完整列表见 [`docs/tools.md`](docs/tools.md)。已运行的调试任务可以直接执行 Shell 命令、传单个文件、复用 Python Kernel，或将环境保存为公开镜像。
+共 **137 个工具**，完整列表见 [`docs/tools.md`](docs/tools.md)。提交前可用 `openi_task_preflight` 检查规格、挂载和预算。运行后可等待、监控、诊断任务，在已有调试环境执行脚本和 Notebook，或预览克隆与批量操作。
 
 ## 安装
 
@@ -80,7 +80,7 @@ python3 -m venv ~/.local/share/openi-bridge/venv
 
 ### 终端用法
 
-不带参数运行 `openi-bridge` 会启动 MCP stdio 服务。加入参数后可以列出工具、查看参数，或用 JSON 调用工具。下面的 123 是示例任务 ID。
+不带参数运行 `openi-bridge` 会启动 MCP stdio 服务。命令行由桥接自己解析，与 MCP 共用同一套工具；加入参数后可以列出工具、查看参数，或用 JSON 调用工具。下面的 123 是示例任务 ID。
 
 ```bash
 openi-bridge tools
@@ -90,10 +90,14 @@ openi-bridge call openi_task_kernel_list '{"task_id":123}' --whoami 2
 ```
 
 `call` 也接受 `-` 从标准输入读 JSON。业务失败退出码为 1，参数错误为 2。
-还可以使用 OpenI 4.0.0 的原生命令，例如 `openi-bridge task specs --json`、
-`openi-bridge image list --type custom` 和 `openi-bridge whoami`。
-用 `openi login` 保存多个账号，`--whoami` 只影响当前调用，`openi whoami --switch 2` 会修改默认账号。
-原生命令沿用官方参数和行为。尤其注意，`image save` 将环境保存为公开镜像。使用 MCP 或 `call` 调用 `openi_image_save` 时，还需传入 `confirm_public=true`。
+还可以直接使用桥接命令，例如 `openi-bridge login`、`openi-bridge whoami`、
+`openi-bridge task specs --json`。
+桥接使用 `openi==4.0.0` 的 Python SDK。pip 安装 SDK 时也会带上官方 `openi` 命令，
+桥接无需调用它。业务命令默认输出缩进 JSON，`--json` 输出单行 JSON。
+用 `openi-bridge login` 保存多个账号，`--whoami` 只影响当前调用，
+`openi-bridge whoami --switch 2` 会修改默认账号。
+保存镜像会公开环境。确认可以公开后，给 `openi-bridge image save` 传入
+`--confirm-public`。使用 MCP 或 `call` 调用 `openi_image_save` 时，需传入 `confirm_public=true`。
 
 要自动开卡、执行再清理，或查询每日积分，可直接用原有入口。
 
@@ -111,14 +115,20 @@ python -m openi_bridge.autopoint --status --whoami 2
 
 | 分组 | 用途 | 数量 |
 | --- | --- | --- |
-| 账号与积分 | 选择账号、看余额、领每日积分、通知 | 10 |
-| 算力与规格 | 查规格、估算机时、保存镜像与查询进度 | 9 |
-| 开卡与跑代码 | 创建和找回任务、跑代码、停/重启/删 | 9 |
-| 已有任务交互 | Shell、单文件传输、持久 Python Kernel | 10 |
-| 看任务 | 状态、日志、调度时间线、产物下载与转存 | 19 |
-| 代码仓 | 建仓、读写、issue、仓库治理面、找别人的仓 | 27 |
-| 数据集与模型库 | 建库、上传、检索、拉回本地 | 14 |
+| 账号与积分 | 选择账号、查组织权限、看余额、领每日积分、离线诊断、通知 | 13 |
+| 算力与规格 | 按镜像和节点数选规格、估算机时、保存镜像与查询进度 | 11 |
+| 开卡与跑代码 | 预检、创建、找回和克隆任务、批量操作 | 13 |
+| 已有任务交互 | Shell、脚本、文件、Python Kernel 和 Notebook | 17 |
+| 看任务 | 等待、监控、诊断、日志、产物下载与转存 | 25 |
+| 代码仓 | 个人与组织仓、读写、issue、仓库治理面、找别人的仓 | 30 |
+| 数据集与模型库 | 创建、组织筛选、README、多文件传输 | 24 |
 | 任务模板 | 别人配好的一键开任务模板 | 4 |
+
+通过 MCP 或 `openi-bridge call` 调用 `openi_task_clone` 或批量变更时，默认只预览。
+传入 `confirm=true` 才提交。单任务操作遵循各自的执行规则。
+
+用 `openi-bridge doctor` 检查本机依赖和工具数量，或用 `openi-bridge follow 123` 跟踪日志。
+任务对比、费用守护、目录同步和 YAML 批量创建的示例见[使用指南](docs/usage.md)。
 
 改状态的工具（停 / 重启 / 删）都会**回读确认**状态真的变了——任务在 RUNNING 时按分钟
 计费，把"请求已受理"当成"已经停了"是要花钱的。
@@ -127,7 +137,7 @@ python -m openi_bridge.autopoint --status --whoami 2
 
 | 文档 | 内容 |
 | --- | --- |
-| [`docs/tools.md`](docs/tools.md) | 102 个工具的完整表格与参数 |
+| [`docs/tools.md`](docs/tools.md) | 137 个工具的完整表格与参数 |
 | [`docs/usage.md`](docs/usage.md) | 常见说法与典型流程（自然语言 → 工具） |
 | [`docs/install.md`](docs/install.md) | 四个客户端的手工配置片段 |
 | [`docs/compute.md`](docs/compute.md) | 算力与镜像：有哪些卡、怎么选镜像 |

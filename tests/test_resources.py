@@ -28,6 +28,15 @@ from openi_bridge.resources import (
 IMAGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
+def _defined_tools():
+    """Return the names of every tool registered on the MCP server."""
+    import asyncio
+
+    from openi_bridge import server
+
+    return {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+
+
 class TestVerifiedImageTrust:
     """The override gate: only verified, well-formed entries may be used."""
 
@@ -103,14 +112,6 @@ class TestToolNameReferences:
     # Non-tool identifiers that legitimately appear in prose.
     ALLOWED = {"openi_bridge", "openi_resource"}
 
-    def _defined_tools(self):
-        import re
-        from pathlib import Path
-
-        source = Path(__file__).resolve().parents[1] / "src/openi_bridge/server.py"
-        text = source.read_text(encoding="utf-8")
-        return set(re.findall(r"def (openi_[a-z_]+)\(", text))
-
     def _referenced_names(self):
         import re
         from pathlib import Path
@@ -122,7 +123,7 @@ class TestToolNameReferences:
         return names
 
     def test_no_dangling_tool_references(self):
-        defined = self._defined_tools()
+        defined = _defined_tools()
         assert defined, "failed to parse any tool definitions"
         dangling = sorted(self._referenced_names() - defined - self.ALLOWED)
         assert not dangling, (
@@ -159,30 +160,26 @@ class TestReadmeConsistency:
             encoding="utf-8"
         )
 
-    def _defined_tools(self):
-        import re
-        from pathlib import Path
-
-        text = (Path(__file__).resolve().parents[1] / "src/openi_bridge/server.py").read_text(
-            encoding="utf-8"
-        )
-        return set(re.findall(r"^def (openi_[a-z_]+)\(", text, re.M))
-
     def test_every_tool_is_documented_exactly_once(self):
         import re
 
         rows = re.findall(r"^\| (openi_[a-z_]+) \|", self._tool_docs(), re.M)
-        defined = self._defined_tools()
-        undocumented = sorted(defined - set(rows))
+        defined = _defined_tools()
+        documented = set(rows)
+        undocumented = sorted(defined - documented)
+        unregistered = sorted(documented - defined)
         duplicated = sorted({r for r in rows if rows.count(r) > 1})
         assert not undocumented, f"tools missing from the README table: {undocumented}"
+        assert not unregistered, (
+            f"README table lists tools that are not registered: {unregistered}"
+        )
         assert not duplicated, f"tools listed twice in the README table: {duplicated}"
 
     def test_stated_tool_count_matches_reality(self):
         import re
 
         # the count is stated in both places; both must agree with reality
-        expected = len(self._defined_tools())
+        expected = len(_defined_tools())
         for name, text in (("README.md", self._readme()), ("docs/tools.md", self._tool_docs())):
             m = re.search(r"共 \*{0,2}(\d+)\*{0,2} 个工具", text)
             assert m, f"{name} no longer states a tool count"

@@ -20,10 +20,12 @@ def sdk_tool(fn: Callable[..., str]) -> Callable[..., Any]:
     async def run(*args: Any, **kwargs: Any) -> str:
         try:
             return await asyncio.to_thread(scoped, *args, **kwargs)
-        except ValueError as exc:  # Account selection failed before the SDK call.
-            return dump({"ok": False, "error": str(exc)})
+        except ValueError as exc:
+            return dump({"ok": False, "error": _message(str(exc), None)})
         except ImportError:
             return dump({"ok": False, "error": "请安装项目依赖 openi==4.0.0"})
+        except Exception as exc:
+            return dump({"ok": False, "error": f"OpenI 调用失败 ({type(exc).__name__})"})
     return run
 
 
@@ -45,12 +47,13 @@ def _message(value: str, token: str | None) -> str:
     if token:
         value = value.replace(token, "[redacted]")
     # Jupyter errors may contain a signed endpoint or an embedded query token.
-    return re.sub(r"(?i)(?:https?|wss?)://[^\s]+[?][^\s]+", "[redacted URL]", value)
+    value = re.sub(r"(?i)(?:https?|wss?)://[^\s]+[?][^\s]+", "[redacted URL]", value)
+    return value.replace("openi login", "openi-bridge login")
 
 
-def invoke(operation: str, **params: Any) -> str:
+def invoke(operation: str | Callable[..., Any], **params: Any) -> str:
     """Return the SDK business envelope plus the bridge's ok/error fields."""
-    from openi import OpeniError, image, remote_files, task
+    from openi import OpeniError, TransferError, image, remote_files, task
 
     if operation == "image_save" and params.pop("confirm_public", False) is not True:
         return dump({"ok": False, "error": "保存的镜像会公开，请确认环境不含私有内容后传 confirm_public=true。"})
@@ -74,9 +77,11 @@ def invoke(operation: str, **params: Any) -> str:
             result = _accounts(**params)
         else:
             if not creds.has_token:
-                return dump({"ok": False, "error": "NO_TOKEN: 请先运行 openi login", **extra})
+                return dump({"ok": False, "error": "NO_TOKEN: 请先运行 openi-bridge login", **extra})
             params.update(token=creds.token, endpoint=creds.endpoint)
-            if operation in ("task_remote_upload", "task_remote_download"):
+            if callable(operation):
+                result = operation(**params)
+            elif operation in ("task_remote_upload", "task_remote_download"):
                 result = remote_files(operation.removeprefix("task_remote_"), **params)
             else:
                 kernel = task.remote.kernel
@@ -103,12 +108,24 @@ def invoke(operation: str, **params: Any) -> str:
                 error[key] = exc.result[key]
         if getattr(exc, "status_code", None) is not None:
             error["status_code"] = exc.status_code
+        if isinstance(exc, TransferError) and isinstance(exc.result.get("data"), dict):
+            data = exc.result["data"]
+            error["data"] = {
+                key: [_message(str(item), creds.token) for item in data[key]]
+                for key in ("succeeded", "failed", "skipped", "paths")
+                if isinstance(data.get(key), list)
+            }
         return dump({**error, **extra})
     except Exception as exc:
         # Unknown transport errors can include request URLs and credentials.
         return dump({"ok": False, "error": f"OpenI SDK 调用失败 ({type(exc).__name__})", **extra})
 
-    ok = result.get("code") == 0
+    if not isinstance(result, dict) or type(result.get("code")) is not int:
+        return dump({"ok": False, "error": "OpenI SDK 返回的业务回执无效", **extra})
+    data = result.get("data")
+    partial = isinstance(data, dict) and bool(data.get("failed"))
+    ok = result["code"] == 0 and not partial
     if not ok:
-        result["error"] = result["msg"] = _message(str(result.get("msg") or "操作失败"), creds.token)
+        message = "部分文件传输失败" if partial else str(result.get("msg") or "操作失败")
+        result["error"] = result["msg"] = _message(message, creds.token)
     return dump({**result, "ok": ok, **extra})

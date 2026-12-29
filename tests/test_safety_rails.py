@@ -102,6 +102,11 @@ def task_api(monkeypatch, isolated_task_leases):
                     if "page" in response:
                         assert request.url.params["page"] == str(response["page"])
                     return httpx.Response(200, json={"code": 0, "data": response})
+                if request.method == "GET" and request.url.path == "/api/v1/ai_task":
+                    task_id = int(request.url.params["id"])
+                    return httpx.Response(200, json={
+                        "code": 0, "data": {"task": {"job_type": "DEBUG", "id": task_id}},
+                    })
                 assert request.method == "GET" and path == "brief"
                 observed = observations[0]
                 if len(observations) > 1:

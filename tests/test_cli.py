@@ -82,3 +82,82 @@ def test_sync_call_preserves_default_preview(monkeypatch, capsys):
     monkeypatch.setattr(server, "_client", lambda: pytest.fail("unexpected API call"))
     assert invoke(monkeypatch, "call", "openi_start_task_raw", args) == 0
     assert json.loads(capsys.readouterr().out)["dry_run"] is True
+
+
+def test_follow_retries_cursor_and_drains_terminal_tail(monkeypatch, capsys):
+    calls, pages = [], [
+        {"ok": True, "cursor": 3, "terminal": False, "has_more": True, "lines": ["head"]},
+        {"ok": False, "retryable": True, "cursor": 3, "error": "connection reset"},
+        {"ok": True, "cursor": 4, "terminal": True, "has_more": True, "lines": ["more"]},
+        {"ok": True, "cursor": 5, "terminal": True, "has_more": False, "lines": ["tail"]},
+    ]
+    async def follow(task_id, **kwargs):
+        calls.append((task_id, kwargs["cursor"]))
+        assert kwargs["timeout"] == 5
+        return json.dumps(pages.pop(0))
+    monkeypatch.setattr(server, "openi_task_follow", follow)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    assert invoke(monkeypatch, "follow", "7") == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ["head", "more", "tail"]
+    assert "connection reset" in captured.err
+    assert calls == [("7", None), ("7", 3), ("7", 3), ("7", 4)]
+
+
+def test_version_and_doctor_offline(monkeypatch, tmp_path, capsys):
+    from openi_bridge import __version__
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("OPENI_TOKEN", raising=False)
+    monkeypatch.setattr(server, "_client", lambda: pytest.fail("unexpected API call"))
+    with pytest.raises(SystemExit) as exc:
+        invoke(monkeypatch, "--version")
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"openi-bridge {__version__}"
+    assert invoke(monkeypatch, "doctor") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    assert report["account_configured"] is False
+    assert report["tool_count"] == len(asyncio.run(server.mcp.list_tools())) > 0
+    secret = "doctor-secret-token"
+    folder = tmp_path / ".openi"
+    folder.mkdir()
+    (folder / "token.json").write_text(json.dumps(
+        {"token": secret, "endpoint": "https://example.invalid"}))
+    assert invoke(monkeypatch, "doctor") == 0
+    out = capsys.readouterr().out
+    assert json.loads(out)["account_configured"] is True
+    assert secret not in out and "example.invalid" not in out
+
+
+def test_recipe_cli_save_preview_and_rejections(monkeypatch, tmp_path, capsys):
+    import yaml
+    from openi_bridge import recipes
+
+    monkeypatch.setattr(recipes.v4, "invoke", lambda *a, **k: pytest.fail("platform called"))
+    text = "task:\n  job_type: DEBUG\n  compute_source: CPU\n  spec_id: 1\n  image_id: base-image\n"
+    target = tmp_path / "recipe.yaml"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+    assert invoke(monkeypatch, "recipe", "--save", str(target)) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["ok"] is True and preview["dry_run"] is True and preview["count"] == 1
+    saved = target.read_text(encoding="utf-8")
+    assert saved == text and yaml.safe_load(saved)["task"]["job_type"] == "DEBUG"
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("task: {}\n"))
+    with pytest.raises(SystemExit) as exc:
+        invoke(monkeypatch, "recipe", "--save", str(target))
+    assert exc.value.code == 2
+    assert target.read_text(encoding="utf-8") == text
+    assert "禁止覆盖" in capsys.readouterr().err
+
+    assert invoke(monkeypatch, "recipe", str(target), "--confirm") == 1
+    output = capsys.readouterr()
+    assert "run_id" in output.out + output.err
+
+
+def test_doctor_missing_dependency(monkeypatch, capsys):
+    from openi_bridge import diagnostics
+    monkeypatch.setattr(diagnostics, "_dependency", lambda module, package: (False, None))
+    assert invoke(monkeypatch, "doctor") == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False and report["missing_dependencies"]
