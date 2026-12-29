@@ -615,13 +615,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--keep", action="store_true", help="跑完保留任务，打印 Jupyter 入口")
     parser.add_argument("--dry-run", action="store_true", help="只打印计划，不建任务")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出完整报告")
+    parser.add_argument("--whoami", default=None, help="使用的账号（用户名或序号），默认当前令牌账号")
     args = parser.parse_args(argv)
 
     code = _read_code(args)
     if not code.strip() and not args.dry_run:
         parser.error("没有要执行的代码：传 --code、--script，或用管道喂 stdin")
 
-    with OpenIClient() as client:
+    with autopoint.cli_account_scope(parser, args.whoami), OpenIClient() as client:
         report = run_on_card(
             client,
             code,

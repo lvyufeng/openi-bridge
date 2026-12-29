@@ -79,8 +79,16 @@ python -m openi_bridge.autopoint --status
 python -m openi_bridge.install_mcp --apply
 ~~~
 
-完整的 85 个工具见[工具全表](tools.md)（按用途分组）。从零创建任务的顺序是固定的：`openi_whoami`
+完整的 102 个工具见[工具全表](tools.md)（按用途分组）。从零创建任务的顺序是固定的：`openi_whoami`
 → `openi_list_creation_options` → 选代码仓和分支 → `openi_start_task` →
 `openi_get_task` / `openi_task_debug_url` → 用完 `openi_stop_task`，必要时
 `openi_delete_task`。想省掉“自己找仓、自己配 spec、自己挂数据集”这几步，就先用
 `openi_list_task_templates` 挑一个别人跑通的模板，再 `openi_start_task_from_template`。
+
+调试任务 RUNNING 后，可以直接在它上面执行命令、传文件和管内核，下面示例用虚构任务 ID `123`。
+`openi-bridge call openi_task_remote_shell '{"task_id":123,"command":"pwd"}'` 在容器里执行
+shell 命令，`openi_task_remote_upload(task_id, path, target)` 把本地文件传到任务，
+`openi_task_kernel_create` / `openi_task_kernel_run` / `openi_task_kernel_delete` 分别创建、
+运行、关闭内核（`run` 要 `task_id`、`kernel_id`、`code`）。关闭 Kernel 与停止计费任务是两步。
+`openi_task_kernel_delete` 只关内核，停止计费还要 `openi_stop_task`，必要时再
+`openi_delete_task`。通过 `openi_accounts` 查看用户名和序号，调用业务工具时传 `whoami` 指定本次使用的账号。

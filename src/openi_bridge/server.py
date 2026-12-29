@@ -29,7 +29,7 @@ from .client import (
     summarize_task_template,
     template_image_url,
 )
-from . import autopoint, exec_on_card
+from . import auth, autopoint, exec_on_card, v4
 from .resources import COMPUTE_SOURCES, POINT_ACTIONS, POINT_NOTES, describe_resources
 
 try:  # mcp 2.x renamed FastMCP to MCPServer
@@ -62,8 +62,13 @@ mcp = _Server(
         "（模板自带代码仓/分支/启动文件/数据集挂载），openi_list_compute_resources 看平台"
         "在线的算力中心与卡型。在线推理任务（job_type=ONLINEINFERENCE）用 openi_start_task "
         "建，容器里的服务监听 8000 端口，RUNNING 之后用 openi_task_service_url 取对外地址。"
-        "使用前必须设置 "
-        "OPENI_TOKEN 环境变量，令牌在 https://openi.pcl.ac.cn/user/settings/applications 生成。"
+        "通过 openi login 或 OPENI_TOKEN 登录。openi_accounts 查看已存账号，"
+        "业务工具传 whoami 用户名或序号只影响本次调用。"
+        "需幂等提交时用 openi_task_create，回执丢失先用 openi_task_create_retrieve。"
+        "已有调试任务用 openi_task_remote_shell 跑命令，openi_task_remote_upload 或 "
+        "openi_task_remote_download 传单文件。openi_task_kernel_create 和 "
+        "openi_task_kernel_run 复用 Python 状态，结束用 openi_task_kernel_delete。"
+        "openi_image_save 会公开镜像，须事先确认可公开。"
         "任务跑完后用 openi_task_output_dir / openi_task_output_files 看产出文件、"
         "openi_task_download_output 取单个文件、openi_task_download_output_archive 整包"
         "打 zip 下载、openi_task_download_log 取整份日志；"
@@ -102,7 +107,7 @@ def _err(exc: Exception) -> str:
 def tool(fn: Any) -> Any:
     """把工具体里重复的 try/except 收成一层的装饰器。
 
-    83 个工具的 except 块逐字相同：捕获 Exception 后交给 _err 渲染成
+    业务工具统一捕获 Exception 后交给 _err 渲染成
     {ok: false, error: ...}。写在每个函数里除了让文件变长，还让"某个工具忘了
     包 except"变成一件可能发生的事——那种工具会把异常直接抛给 MCP 客户端。
 
@@ -119,6 +124,8 @@ def tool(fn: Any) -> Any:
     成错误信封，行为与手写 try/except 完全一致。
     """
     import functools
+
+    fn = auth.account_tool(fn)
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> str:
@@ -2425,6 +2432,164 @@ def openi_autopoint_schedule() -> str:
             ],
         }
     )
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_accounts(switch: str | int | None = None) -> str:
+    """列出账号的序号、用户名和站点。仅显式传 switch 时修改 openi 的默认账号，可传用户名或序号。"""
+    return v4.invoke("accounts", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_remote_shell(
+    task_id: int, command: str, cwd: str | None = None,
+    timeout: float = 300, ready_timeout: float = 30, output_limit: int = 1048576,
+) -> str:
+    """在运行中的 DEBUG 或在线推理任务上执行独立 Shell 命令，返回输出和退出状态。cwd 只作用于本次。"""
+    return v4.invoke("task_remote_shell", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_remote_upload(
+    task_id: int, path: str, target: str | None = None,
+    overwrite: bool = False, ready_timeout: float = 30,
+) -> str:
+    """把本地单文件 path 上传到运行中任务的 Jupyter 根目录下相对路径 target。上限 100 MB，默认不覆盖。"""
+    return v4.invoke("task_remote_upload", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_remote_download(
+    task_id: int, path: str, target: str | None = None,
+    overwrite: bool = False, ready_timeout: float = 30,
+) -> str:
+    """下载运行中任务的单文件。path 相对 Jupyter 根目录，target 为本地文件名。上限 100 MB，默认不覆盖。"""
+    return v4.invoke("task_remote_download", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_kernel_list(task_id: int, ready_timeout: float = 30) -> str:
+    """列出运行中任务的 Jupyter Kernel 和各自状态。"""
+    return v4.invoke("task_kernel_list", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_kernel_create(
+    task_id: int, name: str | None = None, cwd: str | None = None, ready_timeout: float = 30,
+) -> str:
+    """创建持久 Python Kernel，返回 kernel_id。name 为 kernelspec，cwd 为初始工作目录。"""
+    return v4.invoke("task_kernel_create", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_kernel_info(task_id: int, kernel_id: str, ready_timeout: float = 30) -> str:
+    """查看指定持久 Kernel 的状态。"""
+    return v4.invoke("task_kernel_info", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_kernel_run(
+    task_id: int, kernel_id: str, code: str, timeout: float = 300,
+    ready_timeout: float = 30, output_limit: int = 1048576,
+) -> str:
+    """在指定 Kernel 中串行运行 Python 代码，保留变量和工作目录。超时后先查状态，避免重复执行。"""
+    return v4.invoke("task_kernel_run", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_kernel_interrupt(task_id: int, kernel_id: str, ready_timeout: float = 30) -> str:
+    """请求中断指定 Kernel 的执行，保留会话。"""
+    return v4.invoke("task_kernel_interrupt", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_kernel_restart(task_id: int, kernel_id: str, ready_timeout: float = 30) -> str:
+    """重启指定 Kernel，清空内存中的变量。"""
+    return v4.invoke("task_kernel_restart", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_kernel_delete(task_id: int, kernel_id: str, ready_timeout: float = 30) -> str:
+    """关闭指定 Kernel 并释放内存。计算任务仍在运行，结束计费还需停任务。"""
+    return v4.invoke("task_kernel_delete", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_image_list(
+    query: str | None = None, type: str = "recommend", job_type: str | None = None,
+    compute_source: str | None = None, spec_id: int | None = None,
+    framework: str | None = None, framework_version: str | None = None,
+    python_version: str | None = None, cuda_version: str | None = None,
+    cann_version: str | None = None, dtk_version: str | None = None,
+    page: int = 1, page_size: int = 15, internet_required: bool = False,
+    visualize_required: bool = False,
+) -> str:
+    """查推荐镜像（recommend）或自有镜像（custom）。按 spec_id 过滤时还需指定 job_type。"""
+    return v4.invoke("image_list", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_image_save(
+    task_id: int, image_name: str, description: str, framework: str, python_version: str,
+    confirm_public: bool = False, framework_version: str | None = None,
+    cuda_version: str | None = None, cann_version: str | None = None,
+    dtk_version: str | None = None, operation_system: str | None = None,
+    operation_system_version: str | None = None, third_packages: str | None = None,
+    topics: str | None = None,
+) -> str:
+    """将运行中的 DEBUG 环境保存为公开镜像。确认没有令牌、私有数据和权重后才可传 confirm_public=true。"""
+    return v4.invoke("image_save", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_image_status(image_id: str) -> str:
+    """按镜像 ID 查询保存进度，0 保存中、1 成功、2 失败。"""
+    return v4.invoke("image_status", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_create(
+    job_type: str, compute_source: str, spec_id: int,
+    image_id: str | None = None, external_image_url: str | None = None,
+    repo_full_name: str | None = None, repo_branch_name: str | None = None,
+    repo_commit_id: str | None = None, repo_boot_file: str | None = None,
+    repo_boot_file_args: list[str] | None = None, datasets: list[str] | None = None,
+    models: list[str] | None = None, display_job_name: str | None = None,
+    description: str | None = None, internet_required: bool = False,
+    work_server_number: int | None = None, time_limit_hours: int | None = None,
+    service_endpoint: str | None = None, port: int | None = None,
+    idempotency_key: str | None = None,
+) -> str:
+    """按幂等键提交 DEBUG、TRAIN 或 ONLINEINFERENCE 任务，可能计费。
+
+    image_id 和 external_image_url 二选一。训练及在线推理需要 repo_full_name 和
+    repo_boot_file。datasets/models 填 owner/name 列表，训练参数用 KEY=VALUE 列表。
+    idempotency_key 为 8 至 128 位字母、数字、下划线或连字符。省略时自动生成。
+    建议提交前指定并保存该键，响应丢失先用 openi_task_create_retrieve 找回。
+    """
+    return v4.invoke("task_create", **locals())
+
+
+@mcp.tool()
+@v4.sdk_tool
+def openi_task_create_retrieve(idempotency_key: str) -> str:
+    """按原幂等键找回 openi_task_create 的创建记录和任务 ID。只查询，不会重复提交。"""
+    return v4.invoke("task_create_retrieve", **locals())
 
 
 def main() -> None:

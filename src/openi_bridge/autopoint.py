@@ -47,7 +47,7 @@ import json
 import os
 import sys
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 from uuid import uuid4
@@ -55,6 +55,7 @@ from uuid import uuid4
 import httpx
 
 from . import task_leases
+from .auth import account_scope
 from .client import COMPUTE_SOURCES as ALL_SOURCES
 from .client import (
     DEFAULT_CLUSTER, TASK_TERMINAL_STATUSES, OpenIClient, OpenIError,
@@ -655,6 +656,18 @@ def claim_daily_points(
 # ------------------------------------------------------------------------ CLI
 
 
+@contextmanager
+def cli_account_scope(
+    parser: argparse.ArgumentParser, whoami: str | int | None
+) -> Iterator[None]:
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(account_scope(whoami))
+        except ValueError as exc:
+            parser.error(str(exc))
+        yield
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m openi_bridge.autopoint",
@@ -677,9 +690,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="即使今天已经拿到那 10 分也照常跑一遍，用来验证链路是否可用",
     )
     task_mode.add_argument("--reap", action="store_true", help="只回收遗留的自动化任务")
+    parser.add_argument("--whoami", default=None, help="使用的账号（用户名或序号），默认当前令牌账号")
     args = parser.parse_args(argv)
 
-    with OpenIClient() as client:
+    with cli_account_scope(parser, args.whoami), OpenIClient() as client:
         if args.reap:
             reaped = reap_leftovers(client)
             report = {

@@ -1,17 +1,18 @@
 # 工具全表
 
-共 86 个工具，都是 `openi_` 前缀。按"你想干什么"分组；同一个工具只会出现在
+共 102 个工具，都是 `openi_` 前缀。按"你想干什么"分组；同一个工具只会出现在
 最贴近它用途的那一组里。
 
 > 分组速览见 [README 的工具部分](../README.md#工具)。
 
-
+使用 `openi-bridge tools 工具名` 查询完整参数。业务工具可传 `whoami` 指定已登录的用户名或账号序号，仅本次调用生效。同名账号请使用序号。没有匹配的账号时调用直接失败。
 
 | 分组 | 用途 | 工具数 |
 | --- | --- | --- |
-| [账号与积分](#账号与积分) | 先确认令牌能用、看还剩多少算力、今天的分领没领。 | 9 |
-| [算力与规格](#算力与规格) | 平台现在有什么、你这个账号能开什么、余额够开多久。 | 6 |
-| [开卡与跑代码](#开卡与跑代码) | 建任务、在卡上跑一段代码、停/重启/删（改状态的都会回读确认）。 | 7 |
+| [账号与积分](#账号与积分) | 查账号、余额、每日积分和通知。 | 10 |
+| [算力与规格](#算力与规格) | 查规格、估算可用机时、保存镜像与查询进度。 | 9 |
+| [开卡与跑代码](#开卡与跑代码) | 创建和找回任务、跑代码、停/重启/删。 | 9 |
+| [已有任务交互](#已有任务交互) | 在运行中的任务执行命令、传文件、管理 Python 会话。 | 10 |
 | [看任务](#看任务) | 状态、日志、调度时间线、产物清单与下载、产物转存。 | 19 |
 | [代码仓](#代码仓) | 建仓、读写文件、提交历史、issue 与仓库治理面、找别人的仓。 | 27 |
 | [数据集与模型库](#数据集与模型库) | 建库、上传、检索、拉回本地、删文件。 | 14 |
@@ -24,6 +25,7 @@
 | 工具 | 作用 |
 | --- | --- |
 | openi_whoami | 查看令牌对应的账号，确认令牌可用 |
+| openi_accounts | 列出账号序号和默认账号。显式传 `switch` 用户名或序号会修改 OpenI 全局默认账号 |
 | openi_points | 查看积分余额、单日获取上限与平台公布的完整获取规则 |
 | openi_points_today | 看今天（北京时间）已经拿到多少分、算力那 10 分还在不在、还剩哪些每日项 |
 | openi_points_history | 查看积分流水（获取/消耗明细，10 条一页，按天汇总） |
@@ -44,6 +46,9 @@
 | openi_list_creation_options | 列出当前账号实时可开的规格（含 spec_id）与镜像、余额 |
 | openi_list_images_for_spec | 查询某个 spec 可用的镜像（C2Net 上通常为空） |
 | openi_list_public_images | 列出可真正拉起的公共镜像地址（平台推荐 + 自己收藏） |
+| openi_image_list | 查询推荐或自有镜像（`type=recommend/custom`），支持规格、框架及版本过滤 |
+| openi_image_save | 把运行中 DEBUG 任务保存为**公开**镜像。需要 task_id、image_name、description、framework、python_version，检查环境不含令牌、权重及私有内容后方可传 `confirm_public=true` |
+| openi_image_status | 按 image_id 查询保存状态，0 保存中、1 成功、2 失败 |
 | openi_estimate_runtime | 按当前积分余额估算每个规格还能开多少机时（小时/天，已按 6 分钟向下取整） |
 
 ### 开卡与跑代码
@@ -53,12 +58,33 @@
 | 工具 | 作用 |
 | --- | --- |
 | openi_start_task | 新建并启动计算任务（调试/训练/推理） |
+| openi_task_create | 通过 OpenI 4.0.0 提交幂等创建请求。支持 DEBUG、TRAIN、ONLINEINFERENCE。需要 job_type、compute_source、spec_id 和 image_id 或 external_image_url |
+| openi_task_create_retrieve | 用 idempotency_key 查询上一项的创建记录和任务 ID，仅查询 |
 | openi_start_task_raw | 用自定义 JSON 请求体创建任务（兜底用；**默认只预览**，需显式 dry_run=False 才真建） |
 | openi_run_on_card | 在云脑的一张卡上直接跑一段代码：建 DEBUG 任务 → 连它的 Jupyter 内核执行 → 收 stdout → 清理 |
 | openi_stop_task | 停止任务、释放算力、停止计费（会回读确认状态真的变成已停止） |
 | openi_restart_task | 重启已停止的任务（会回读确认任务确实离开了已停止状态） |
 | openi_delete_task | 删除任务（需先停止；会回读确认任务确实消失了） |
 | openi_sdk_code | 生成容器内访问数据集/模型的示例代码 |
+
+需要幂等保证时，请在提交前选定并记录 `idempotency_key`（8 到 128 位英文字母、数字、下划线或连字符）。省略时工具生成并返回一个键。回执丢失时先用原账号和原键查询，同一次提交重试应保持键和参数一致。训练和在线推理还需要 `repo_full_name` 与 `repo_boot_file`，数据集与模型挂载使用 `owner/name` 列表。原有 `openi_start_task` 和模板工具保留原接口。
+
+### 已有任务交互
+
+适用于提供 Jupyter 的运行中调试或在线推理任务。每次都要传 `task_id`。同一 Kernel 的代码应串行执行，超时后先查看状态，避免重复运行。文件路径相对 Jupyter 根目录，上传下载均限单文件 100 MB，默认不覆盖，可显式传 `overwrite=true`。
+
+| 工具 | 作用 |
+| --- | --- |
+| openi_task_remote_shell | 运行独立 Shell 命令 `command`，可指定 `cwd`，返回输出和退出状态 |
+| openi_task_remote_upload | 本地 `path` 上传到云端 `target`，默认使用源文件名 |
+| openi_task_remote_download | 云端 `path` 下载到本地 `target`，默认保存到当前目录 |
+| openi_task_kernel_list | 查询 Kernel 列表及状态 |
+| openi_task_kernel_create | 创建持久 Python 会话，返回 kernel_id，可设 name 和 cwd |
+| openi_task_kernel_info | 查看 kernel_id 对应会话的状态 |
+| openi_task_kernel_run | 传 kernel_id 和 code 执行代码，多次调用保留变量和工作目录 |
+| openi_task_kernel_interrupt | 请求中断正在运行的代码 |
+| openi_task_kernel_restart | 重启会话并清空内存 |
+| openi_task_kernel_delete | 关闭会话并释放内存。要停止计费还需停计算任务 |
 
 ### 看任务
 

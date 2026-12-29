@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Iterator, Optional
 
 DEFAULT_ENDPOINT = "https://openi.pcl.ac.cn"
 
@@ -41,6 +45,48 @@ def _read_token_file() -> dict:
         return {}
 
 
+_selected: ContextVar[Credentials | None] = ContextVar("selected_account", default=None)
+
+
+@contextmanager
+def account_scope(whoami: str | int | None) -> Iterator[None]:
+    """Pin a saved account for this call, including task cleanup and lease lookup."""
+    if whoami is None:
+        yield
+        return
+
+    # Keep the CLI's account ordering, including its legacy top-level token.
+    from openi.core.auth import choose_account, stored_accounts
+    from openi.core.errors import OpeniError
+
+    accounts, _ = stored_accounts(_read_token_file())
+    try:
+        record = choose_account(accounts, whoami)
+    except OpeniError as exc:
+        raise ValueError(str(exc)) from None
+    creds = Credentials(endpoint=record["endpoint"].rstrip("/"), token=record["token"])
+    reset = _selected.set(creds)
+    try:
+        yield
+    finally:
+        _selected.reset(reset)
+
+
+def account_tool(fn: Callable[..., str]) -> Callable[..., str]:
+    """Expose a keyword-only account selector in the schema of a synchronous tool."""
+    @functools.wraps(fn)
+    def scoped(*args: Any, whoami: str | int | None = None, **kwargs: Any) -> str:
+        with account_scope(whoami):
+            return fn(*args, **kwargs)
+
+    sig = inspect.signature(fn, eval_str=True)
+    selector = inspect.Parameter(
+        "whoami", inspect.Parameter.KEYWORD_ONLY, annotation=str | int | None, default=None
+    )
+    scoped.__signature__ = sig.replace(parameters=[*sig.parameters.values(), selector])
+    return scoped
+
+
 def resolve_credentials(
     token: Optional[str] = None, endpoint: Optional[str] = None
 ) -> Credentials:
@@ -48,6 +94,9 @@ def resolve_credentials(
 
     Explicit arguments win, then ~/.openi/token.json, then the environment.
     """
+    selected = _selected.get()
+    if selected is not None and token is None and endpoint is None:
+        return selected
     saved = _read_token_file()
     resolved_token = token or saved.get("token") or os.getenv("OPENI_TOKEN") or None
     resolved_endpoint = (

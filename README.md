@@ -21,11 +21,12 @@
 - **数据**：建数据集/模型库、上传（>64MB 自动分片续传）、检索、拉回本地
 - **积分**：每日算力积分自动领取（零净消耗），可挂定时任务
 
-共 **86 个工具**，完整列表见 [`docs/tools.md`](docs/tools.md)。
+共 **102 个工具**，完整列表见 [`docs/tools.md`](docs/tools.md)。已运行的调试任务可以直接执行 Shell 命令、传单个文件、复用 Python Kernel，或将环境保存为公开镜像。
 
 ## 安装
 
-需要 Python ≥ 3.10。
+需要 Python ≥ 3.10。安装项目时会一起安装 `openi==4.0.0`。升级旧环境时也要更新依赖。
+如果环境固定在 `mcp==1.9.0`，请搭配已验证的 `pydantic==2.11.7`。搭配 2.14.4 时，该版 MCP 导入会失败。
 
 **1. 拿一个令牌。** 打开 https://openi.pcl.ac.cn/user/settings/applications 新建访问令牌，
 写进 `~/.openi/token.json`（注意权限，见下）：
@@ -77,11 +78,28 @@ python3 -m venv ~/.local/share/openi-bridge/venv
 我还剩多少积分，能开多久？
 ```
 
-想直接调工具或写脚本，每个 MCP 工具都有对应的命令行入口：
+### 终端用法
+
+不带参数运行 `openi-bridge` 会启动 MCP stdio 服务。加入参数后可以列出工具、查看参数，或用 JSON 调用工具。下面的 123 是示例任务 ID。
+
+```bash
+openi-bridge tools
+openi-bridge tools openi_task_kernel_run
+openi-bridge call openi_task_remote_shell '{"task_id":123,"command":"pwd"}'
+openi-bridge call openi_task_kernel_list '{"task_id":123}' --whoami 2
+```
+
+`call` 也接受 `-` 从标准输入读 JSON。业务失败退出码为 1，参数错误为 2。
+还可以使用 OpenI 4.0.0 的原生命令，例如 `openi-bridge task specs --json`、
+`openi-bridge image list --type custom` 和 `openi-bridge whoami`。
+用 `openi login` 保存多个账号，`--whoami` 只影响当前调用，`openi whoami --switch 2` 会修改默认账号。
+原生命令沿用官方参数和行为。尤其注意，`image save` 将环境保存为公开镜像。使用 MCP 或 `call` 调用 `openi_image_save` 时，还需传入 `confirm_public=true`。
+
+要自动开卡、执行再清理，或查询每日积分，可直接用原有入口。
 
 ```bash
 python -m openi_bridge.exec_on_card --code "!npu-smi info"
-python -m openi_bridge.autopoint --status
+python -m openi_bridge.autopoint --status --whoami 2
 ```
 
 更多说法与背后的工具、以及从零开一次任务的固定顺序，见
@@ -89,13 +107,14 @@ python -m openi_bridge.autopoint --status
 
 ## 工具
 
-按用途分七组，完整参数与说明见 [`docs/tools.md`](docs/tools.md)：
+按用途分八组，完整参数与说明见 [`docs/tools.md`](docs/tools.md)。
 
 | 分组 | 用途 | 数量 |
 | --- | --- | --- |
-| 账号与积分 | 确认令牌、看余额、领每日积分、通知 | 9 |
-| 算力与规格 | 平台有什么、你能开什么、余额够开多久 | 6 |
-| 开卡与跑代码 | 建任务、在卡上跑代码、停/重启/删 | 7 |
+| 账号与积分 | 选择账号、看余额、领每日积分、通知 | 10 |
+| 算力与规格 | 查规格、估算机时、保存镜像与查询进度 | 9 |
+| 开卡与跑代码 | 创建和找回任务、跑代码、停/重启/删 | 9 |
+| 已有任务交互 | Shell、单文件传输、持久 Python Kernel | 10 |
 | 看任务 | 状态、日志、调度时间线、产物下载与转存 | 19 |
 | 代码仓 | 建仓、读写、issue、仓库治理面、找别人的仓 | 27 |
 | 数据集与模型库 | 建库、上传、检索、拉回本地 | 14 |
@@ -108,7 +127,7 @@ python -m openi_bridge.autopoint --status
 
 | 文档 | 内容 |
 | --- | --- |
-| [`docs/tools.md`](docs/tools.md) | 85 个工具的完整表格与参数 |
+| [`docs/tools.md`](docs/tools.md) | 102 个工具的完整表格与参数 |
 | [`docs/usage.md`](docs/usage.md) | 常见说法与典型流程（自然语言 → 工具） |
 | [`docs/install.md`](docs/install.md) | 四个客户端的手工配置片段 |
 | [`docs/compute.md`](docs/compute.md) | 算力与镜像：有哪些卡、怎么选镜像 |
@@ -134,13 +153,12 @@ pytest
 - `tests/test_safety_rails.py` —— 分片续传编号校验（稀疏编号必须报错而不是跳片）、
   任务停止/删除的回读确认、内核执行状态（`abort` 不得算成功）、翻页终止、下载覆盖保护、
   清理失败不得报成功
-
-每条都对应一个真实发生过的静默失败——把修复回退掉就会红。
+- `tests/test_v4.py`、`tests/test_cli.py`、`tests/test_card_accounts.py` 覆盖 SDK 请求与回执找回、文件传输、Kernel、镜像公开确认、账号隔离和命令行参数检查。
 
 ## 已知限制
 
 - **同时只能有 1 个 running DEBUG 任务**；在线推理同样只能 1 个（平台限制）
-- **在线推理只支持 GPU**，容器里的服务必须监听 8000 端口
+- **在线推理只支持 GPU**。原有 `openi_start_task` 按 8000 端口配置。通过 `openi_task_create` 可同时指定 `service_endpoint` 和 `port`，SDK 接受 8000 到 8800，实际可用范围取决于平台。
 - **METAX-GPGPU 至今未验证**：连测 9 次都没调度到卡，看不出真有沐曦资源池
 - 平台对任务输出是**异步索引**的，刚跑完可能还列不到文件，等一两分钟再试
 - 细节与更多约束见 [`docs/limits.md`](docs/limits.md) 与
