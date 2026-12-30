@@ -1,0 +1,58 @@
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (must match vX.Y.Z)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Invalid tag %q: expected vX.Y.Z\n' "$TAG" >&2
+            exit 1
+          fi
+          printf 'VERSION=%s\n' "${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Download and verify release artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ env.VERSION }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir dist \
+            --pattern "openi_bridge-${VERSION}-py3-none-any.whl" \
+            --pattern "openi_bridge-${VERSION}.tar.gz"
+          expected="$(printf '%s\n' \
+            "openi_bridge-${VERSION}-py3-none-any.whl" \
+            "openi_bridge-${VERSION}.tar.gz" | sort)"
+          actual="$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'Unexpected release artifacts in dist.\nExpected:\n%s\nActual:\n%s\n' \
+              "$expected" "$actual" >&2
+            exit 1
+          fi
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

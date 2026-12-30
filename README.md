@@ -23,10 +23,21 @@
 
 共 **137 个工具**，完整列表见 [`docs/tools.md`](docs/tools.md)。提交前可用 `openi_task_preflight` 检查规格、挂载和预算。运行后可等待、监控、诊断任务，在已有调试环境执行脚本和 Notebook，或预览克隆与批量操作。
 
+## 0.2.0 更新日志
+
+- 工具从 86 个增至 137 个，新增已有任务交互、代码仓、数据集与模型库、任务模板等能力，完整列表见 [`docs/tools.md`](docs/tools.md)。
+- 新增独立 CLI，可列出工具、查看参数并用 JSON 调用，与 MCP 共用同一套工具。桥接基于 `openi==4.0.0` 的 Python SDK，自身不调用官方 `openi` CLI。
+- 工作流覆盖预检、创建、监控诊断、执行和产物转存。升级请运行 `pip install -U openi-bridge`，最低要求 `mcp>=1.26.0`，升级后重启客户端。
+
 ## 安装
 
-需要 Python ≥ 3.10。安装项目时会一起安装 `openi==4.0.0`。升级旧环境时也要更新依赖。
-如果环境固定在 `mcp==1.9.0`，请搭配已验证的 `pydantic==2.11.7`。搭配 2.14.4 时，该版 MCP 导入会失败。
+需要 Python ≥ 3.10。安装或升级：
+
+```bash
+pip install -U openi-bridge
+```
+
+从 PyPI 安装会一并安装 `mcp>=1.26.0` 与 `openi==4.0.0`。旧环境若仍固定在 `mcp==1.9.0`，请先解除固定再升级。
 
 **1. 拿一个令牌。** 打开 https://openi.pcl.ac.cn/user/settings/applications 新建访问令牌，
 写进 `~/.openi/token.json`（注意权限，见下）：
@@ -39,6 +50,9 @@
 
 ```bash
 python3 -m venv ~/.local/share/openi-bridge/venv
+# 发布版
+~/.local/share/openi-bridge/venv/bin/pip install -U openi-bridge
+# 或从本地源码安装
 ~/.local/share/openi-bridge/venv/bin/pip install -e /path/to/openi-bridge
 ```
 
@@ -93,7 +107,7 @@ openi-bridge call openi_task_kernel_list '{"task_id":123}' --whoami 2
 还可以直接使用桥接命令，例如 `openi-bridge login`、`openi-bridge whoami`、
 `openi-bridge task specs --json`。
 桥接使用 `openi==4.0.0` 的 Python SDK。pip 安装 SDK 时也会带上官方 `openi` 命令，
-桥接无需调用它。业务命令默认输出缩进 JSON，`--json` 输出单行 JSON。
+但桥接自身不调用官方 CLI。业务命令默认输出缩进 JSON，`--json` 输出单行 JSON。
 用 `openi-bridge login` 保存多个账号，`--whoami` 只影响当前调用，
 `openi-bridge whoami --switch 2` 会修改默认账号。
 保存镜像会公开环境。确认可以公开后，给 `openi-bridge image save` 传入

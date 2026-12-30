@@ -47,10 +47,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: |
+      - name: Build sdist and wheel
+        run: |
           python -m pip install --upgrade pip build
-          python -m build --wheel
+          python -m build
+      - name: Smoke test wheel in a fresh venv
+        run: |
+          python -m venv "$RUNNER_TEMP/venv-wheel"
+          "$RUNNER_TEMP/venv-wheel/bin/python" -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/venv-wheel/bin/openi-bridge" --version
+          "$RUNNER_TEMP/venv-wheel/bin/openi-bridge" tools > "$RUNNER_TEMP/tools-wheel.txt"
+          echo "openi-bridge tools exited 0 ($(wc -l < "$RUNNER_TEMP/tools-wheel.txt") lines)"
+      - name: Smoke test sdist in a fresh venv
+        run: |
+          python -m venv "$RUNNER_TEMP/venv-sdist"
+          "$RUNNER_TEMP/venv-sdist/bin/python" -m pip install dist/*.tar.gz
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/venv-sdist/bin/openi-bridge" --version
+          "$RUNNER_TEMP/venv-sdist/bin/openi-bridge" tools > "$RUNNER_TEMP/tools-sdist.txt"
+          echo "openi-bridge tools exited 0 ($(wc -l < "$RUNNER_TEMP/tools-sdist.txt") lines)"
       - uses: actions/upload-artifact@v4
         with:
-          name: wheel
-          path: dist/*.whl
+          name: dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
