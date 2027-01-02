@@ -40,9 +40,10 @@ class Credentials:
 
 def _read_token_file() -> dict:
     try:
-        return json.loads(token_file().read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+        data = json.loads(token_file().read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 _selected: ContextVar[Credentials | None] = ContextVar("selected_account", default=None)

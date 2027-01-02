@@ -81,6 +81,27 @@ class TestTokenFileHandling:
     def test_missing_file_is_not_an_error(self, fake_home):
         assert auth.resolve_credentials().token is None
 
+    @pytest.mark.parametrize("content", ["null", "[]", '"token"', "42"])
+    def test_non_dict_json_falls_through_rather_than_crashing(
+        self, fake_home, monkeypatch, content
+    ):
+        d = fake_home / ".openi"
+        d.mkdir()
+        (d / "token.json").write_text(content, encoding="utf-8")
+        monkeypatch.setenv("OPENI_TOKEN", "from-env")
+        creds = auth.resolve_credentials()
+        assert creds.token == "from-env"
+        assert creds.endpoint == auth.DEFAULT_ENDPOINT
+
+    def test_invalid_utf8_falls_through_rather_than_crashing(
+        self, fake_home, monkeypatch
+    ):
+        d = fake_home / ".openi"
+        d.mkdir()
+        (d / "token.json").write_bytes(b"\xff\xfe\x00bad")
+        monkeypatch.setenv("OPENI_TOKEN", "from-env")
+        assert auth.resolve_credentials().token == "from-env"
+
     def test_file_without_token_key_is_not_an_error(self, fake_home):
         _write_token(fake_home, {"endpoint": "https://x.example"})
         creds = auth.resolve_credentials()
